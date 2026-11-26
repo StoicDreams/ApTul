@@ -208,6 +208,13 @@
             "icon": "location|ban"
         },
         {
+            "url": "/image-to-svg",
+            "name": "Image to SVG Converter",
+            "description": "Trace a PNG, JPG, or WebP logo into a clean SVG with flat colors and a transparent background.",
+            "category": "image",
+            "icon": "pen"
+        },
+        {
             "url": "/image-to-base64",
             "name": "Image to Base64",
             "description": "Turn an image into a Base64 data URL, with ready-to-paste HTML and CSS.",

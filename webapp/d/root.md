@@ -18,6 +18,7 @@
 - [Image Resizer](/resize-image): Resize images to an exact width or height, keeping their proportions and format.
 - [EXIF Remover](/remove-exif): Remove GPS location, camera details, and other hidden data from photos before sharing.
 - [Image to Base64](/image-to-base64): Turn an image into a Base64 data URL, with ready-to-paste HTML and CSS.
+- [Image to SVG Converter](/image-to-svg): Trace a PNG, JPG, or WebP logo into a clean SVG with flat colors and a transparent background.
 
 ### PDF Tools
 

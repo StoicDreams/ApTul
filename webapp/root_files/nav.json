@@ -97,6 +97,17 @@
         ]
     },
     {
+        "name": "Video Tools",
+        "icon": "circle_video|theme:warning|backing|inverted",
+        "children": [
+            {
+                "name": "Video Converter",
+                "icon": "film",
+                "url": "/video-converter"
+            }
+        ]
+    },
+    {
         "name": "Developer Tools",
         "icon": "circle_code|theme:secondary|backing|inverted",
         "children": [

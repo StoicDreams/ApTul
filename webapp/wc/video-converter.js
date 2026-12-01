@@ -1,0 +1,1131 @@
+/*!
+ * Ap Tul Video Converter
+ * Change a video's resolution, audio channels, or file type, and remove its metadata, in the browser.
+ * Authored by Erik Gassler - Stoic Dreams
+ * Copyright © 2026 Stoic Dreams - https://www.stoicdreams.com
+ * Licensed under the MIT license - https://github.com/StoicDreams/MyFiCDN/blob/main/LICENSE
+ */
+"use strict"
+{
+    /*
+     * <app-video-converter></app-video-converter>
+     *
+     * The Rust worker reads and writes the files (src/video: mp4_* for MP4, MOV, and M4V, and mkv_* for WebM and MKV).
+     * The browser's own codecs (WebCodecs) decode and encode, and only for what changes: a track whose settings stay
+     * the same, and that the new format can hold, is copied untouched, so cleaning metadata alone is fast and loses
+     * nothing. The output file is built as a Blob from the new headers and slices of the original file, so large
+     * videos are never read into memory whole.
+     *
+     * Each track is described the same way whichever file it came from: its codec (a WebCodecs codec string) and
+     * description, sizes, and frames, six numbers each: offset, size, presentation time and duration in microseconds,
+     * and key frame (FRAME_FIELDS). MP4 tracks also keep their original sample tables, so MP4 to MP4 or MOV copies
+     * are exact.
+     */
+    const ACCEPT = '.mp4,.m4v,.mov,.qt,.webm,.mkv,.ts,.mts,.m2ts,video/mp4,video/quicktime,video/webm,video/x-matroska,video/mp2t';
+    const FIELDS = 6;
+    const HEIGHTS = [2160, 1440, 1080, 720, 480, 360, 240, 144];
+    const MAX_QUEUE = 12;
+    const CHUNK = 8 * 1048576;
+
+    /**
+     * Frames kept in Blobs rather than in memory: every 16 MB becomes a Blob, which the browser can keep on disk.
+     * Each frame's offset in the final Blob is its place in the frame table, so stored frames are sliced just like
+     * frames in the original file.
+     */
+    class FrameStore {
+        constructor() {
+            this.parts = [];
+            this.pending = [];
+            this.pendingSize = 0;
+            this.size = 0;
+        }
+        add(bytes) {
+            const offset = this.size;
+            this.pending.push(bytes);
+            this.pendingSize += bytes.length;
+            this.size += bytes.length;
+            if (this.pendingSize >= 16 * 1048576) this.flush();
+            return offset;
+        }
+        flush() {
+            if (!this.pending.length) return;
+            this.parts.push(new Blob(this.pending));
+            this.pending = [];
+            this.pendingSize = 0;
+        }
+        finish() {
+            this.flush();
+            return new Blob(this.parts);
+        }
+    }
+
+    const FORMATS = {
+        mp4: { label: 'MP4', ext: 'mp4', mime: 'video/mp4' },
+        mov: { label: 'MOV', ext: 'mov', mime: 'video/quicktime' },
+        webm: { label: 'WebM', ext: 'webm', mime: 'video/webm' },
+        mkv: { label: 'MKV', ext: 'mkv', mime: 'video/x-matroska' },
+        m4a: { label: 'M4A', ext: 'm4a', mime: 'audio/mp4', audioOnly: true },
+        weba: { label: 'WebM audio', ext: 'webm', mime: 'audio/webm', audioOnly: true },
+        wav: { label: 'WAV', ext: 'wav', mime: 'audio/wav', audioOnly: true },
+    };
+    /** The codecs each format can hold, by the first part of their codec string. */
+    const HOLDS = {
+        mp4: { video: ['avc1', 'avc3', 'hvc1', 'hev1', 'av01'], audio: ['mp4a', 'opus'] },
+        mov: { video: ['avc1', 'avc3', 'hvc1', 'hev1', 'av01'], audio: ['mp4a', 'opus'] },
+        webm: { video: ['vp8', 'vp09', 'av01'], audio: ['opus', 'vorbis'] },
+        mkv: { video: ['avc1', 'avc3', 'hvc1', 'hev1', 'av01', 'vp8', 'vp09'], audio: ['mp4a', 'opus', 'vorbis', 'flac', 'mp3'] },
+        m4a: { video: [], audio: ['mp4a', 'opus'] },
+        weba: { video: [], audio: ['opus', 'vorbis'] },
+        wav: { video: [], audio: [] },
+    };
+    const FRAME_RATES = [60, 50, 30, 25, 24, 20, 15, 12, 10];
+    const CODEC_NAMES = { avc1: 'H.264', avc3: 'H.264', hvc1: 'HEVC', hev1: 'HEVC', av01: 'AV1', vp8: 'VP8', vp09: 'VP9', mp4a: 'AAC', opus: 'Opus', vorbis: 'Vorbis', flac: 'FLAC', mp3: 'MP3' };
+
+    const family = codec => `${codec || ''}`.split('.')[0];
+    const codecName = codec => CODEC_NAMES[family(codec)] || codec || 'an unknown codec';
+    const formatBytes = n => n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
+    const formatTime = s => {
+        s = Math.max(0, Math.round(s || 0));
+        const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+        return h ? `${h}:${`${m}`.padStart(2, '0')}:${`${sec}`.padStart(2, '0')}` : `${m}:${`${sec}`.padStart(2, '0')}`;
+    };
+    const even = n => Math.max(2, Math.round(n / 2) * 2);
+    const channelName = n => n === 1 ? 'mono' : n === 2 ? 'stereo' : `${n} channels`;
+    /** A three letter language as MP4 packs it. */
+    const packLanguage = lang => /^[a-z]{3}$/.test(lang || '') ? [...lang].reduce((v, c) => (v << 5) | (c.charCodeAt(0) - 0x60), 0) : 0x55c4;
+    /** The MP4 display matrix that turns a picture of this size clockwise. */
+    function matrixFor(rotation, width, height) {
+        const one = 0x10000, w = 0x40000000;
+        switch (((rotation % 360) + 360) % 360) {
+            case 90: return [0, one, 0, -one, 0, 0, height * one, 0, w];
+            case 180: return [-one, 0, 0, 0, -one, 0, width * one, height * one, w];
+            case 270: return [0, -one, 0, one, 0, 0, 0, width * one, w];
+            default: return [one, 0, 0, 0, one, 0, 0, 0, w];
+        }
+    }
+    /** Opus's start-up delay in 48 kHz samples, from its OpusHead. */
+    const opusPreSkip = head => head && head.length >= 12 && head[8] === 1 ? head[10] | (head[11] << 8) : 312;
+
+    /** The top-level boxes of an MP4 or MOV file, read 16 bytes at a time. */
+    async function topBoxes(file) {
+        const boxes = [];
+        let pos = 0;
+        while (pos + 8 <= file.size && boxes.length < 500000) {
+            const view = new DataView(await file.slice(pos, pos + 16).arrayBuffer());
+            let size = view.getUint32(0);
+            const type = String.fromCharCode(view.getUint8(4), view.getUint8(5), view.getUint8(6), view.getUint8(7));
+            if (size === 1) size = Number(view.getBigUint64(8));
+            else if (size === 0) size = file.size - pos;
+            if (size < 8) break;
+            boxes.push({ type, pos, size });
+            pos += size;
+        }
+        return boxes;
+    }
+
+    /** Wait until a codec has room for more work, so memory stays small. */
+    function room(codec, size) {
+        if (codec.state !== 'configured' || codec[size] < MAX_QUEUE) return Promise.resolve();
+        return new Promise(resolve => {
+            const check = () => {
+                if (codec.state !== 'configured' || codec[size] < MAX_QUEUE) {
+                    codec.removeEventListener('dequeue', check);
+                    resolve();
+                }
+            };
+            codec.addEventListener('dequeue', check);
+        });
+    }
+
+    /**
+     * Read frames from the file in order, in reads of up to a few megabytes, and hand each one to `each`.
+     * Neighbouring frames are read together, so a long video isn't thousands of tiny reads.
+     */
+    async function eachFrame(file, frames, each, cancelled) {
+        const count = frames.length / FIELDS;
+        let i = 0;
+        while (i < count) {
+            if (cancelled()) return;
+            const start = frames[i * FIELDS];
+            let end = start + frames[i * FIELDS + 1];
+            let last = i;
+            while (last + 1 < count && end - start < 4 * 1048576) {
+                const next = frames[(last + 1) * FIELDS];
+                if (next < start || next > end + 65536) break;
+                end = Math.max(end, next + frames[(last + 1) * FIELDS + 1]);
+                last++;
+            }
+            const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
+            for (let j = i; j <= last; j++) {
+                const at = frames[j * FIELDS] - start;
+                await each(j, bytes.subarray(at, at + frames[j * FIELDS + 1]));
+            }
+            i = last + 1;
+        }
+    }
+
+    /** A video encoder setting the browser supports, at about 0.1 bits a pixel and never above `maxBitrate`. */
+    async function videoConfig(kind, width, height, framerate, maxBitrate) {
+        const pixels = width * height;
+        // As streaming sites use, but never more than the original spent on the same picture area, so a smaller
+        // resolution makes a smaller file.
+        const bitrate = Math.round(Math.max(100e3, Math.min(40e6, pixels * framerate * 0.1, maxBitrate || Infinity)));
+        const codecs = kind === 'vp9'
+            ? (pixels > 2228224 ? ['vp09.00.50.08', 'vp09.00.51.08'] : pixels > 921600 ? ['vp09.00.40.08', 'vp09.00.41.08'] : ['vp09.00.31.08', 'vp09.00.21.08', 'vp09.00.10.08'])
+            : (pixels > 2228224 ? ['avc1.640033', 'avc1.4d0033'] : pixels > 921600 ? ['avc1.640028', 'avc1.4d0028', 'avc1.640033'] : ['avc1.64001f', 'avc1.4d001f', 'avc1.42001f', 'avc1.640028']);
+        for (const codec of codecs) {
+            const config = { codec, width, height, bitrate, framerate };
+            if (kind !== 'vp9') config.avc = { format: 'avc' };
+            try {
+                if ((await VideoEncoder.isConfigSupported(config)).supported) return config;
+            } catch (_) { }
+        }
+        return null;
+    }
+
+    /** An audio encoder setting: AAC where the format and browser allow it, or Opus, which every browser can encode. */
+    async function audioConfig(codecs, sampleRate, numberOfChannels) {
+        for (const codec of codecs) {
+            const config = { codec, sampleRate, numberOfChannels, bitrate: numberOfChannels === 1 ? 96000 : 160000 };
+            try {
+                if ((await AudioEncoder.isConfigSupported(config)).supported) return config;
+            } catch (_) { }
+        }
+        return null;
+    }
+
+    /** Mix audio to one or two channels. Surround is folded down the usual way: centre and rears at -3 dB. */
+    function mixChannels(planes, frames, target) {
+        const n = planes.length;
+        const left = new Float32Array(frames), right = new Float32Array(frames);
+        if (n === 1) {
+            left.set(planes[0]);
+            right.set(planes[0]);
+        } else if (n === 2) {
+            left.set(planes[0]);
+            right.set(planes[1]);
+        } else {
+            const k = Math.SQRT1_2;
+            const [l, r, c, , ls, rs] = planes;
+            for (let i = 0; i < frames; i++) {
+                left[i] = l[i] + (c ? k * c[i] : 0) + (ls ? k * ls[i] : 0);
+                right[i] = r[i] + (c ? k * c[i] : 0) + (rs ? k * rs[i] : 0);
+            }
+        }
+        if (target === 2) {
+            const out = new Float32Array(frames * 2);
+            out.set(left, 0);
+            out.set(right, frames);
+            return out;
+        }
+        const out = new Float32Array(frames);
+        for (let i = 0; i < frames; i++) out[i] = (left[i] + right[i]) / 2;
+        return out;
+    }
+
+    /**
+     * MP4 sample tables (decode time, composition offset, and duration in `timescale` ticks) for frames given by
+     * presentation time. Decode times are the presentation times in order, so reordered frames get offsets.
+     */
+    function mp4Samples(frames, timescale) {
+        const count = frames.length / FIELDS;
+        const pts = new Array(count);
+        for (let i = 0; i < count; i++) pts[i] = Math.round(frames[i * FIELDS + 2] * timescale / 1e6);
+        const sorted = [...pts].sort((a, b) => a - b);
+        const out = new Float64Array(count * FIELDS);
+        let last = 1;
+        for (let i = 0; i < count; i++) {
+            const dts = sorted[i];
+            const given = Math.round(frames[i * FIELDS + 4] * timescale / 1e6);
+            const duration = i + 1 < count ? Math.max(1, sorted[i + 1] - dts) : Math.max(1, given || last);
+            last = duration;
+            out.set([frames[i * FIELDS], frames[i * FIELDS + 1], dts - sorted[0], pts[i] - dts, duration, frames[i * FIELDS + 5]], i * FIELDS);
+        }
+        return { samples: out, first: sorted[0] || 0 };
+    }
+
+    webui.define('app-video-converter', {
+        constructor() {
+            const t = this;
+            const q = selector => t.template.querySelector(selector);
+            t._drop = q('.pick');
+            t._file = q('input[type=file]');
+            t._fileName = q('.file-name');
+            t._status = q('.status');
+            t._about = q('.about');
+            t._summary = q('.summary');
+            t._metadata = q('.metadata');
+            t._format = q('select.format');
+            t._resolution = q('select.resolution');
+            t._fps = q('select.fps');
+            t._audio = q('select.audio');
+            t._plan = q('.plan');
+            t._convert = q('button.convert');
+            t._cancel = q('button.cancel');
+            t._progressBox = q('.progress');
+            t._progress = q('progress');
+            t._progressText = q('.progress-text');
+            t._result = q('.result');
+            t._resultText = q('.result-text');
+            t._preview = q('video');
+            t._name = q('input.name');
+            t._download = q('button.download');
+            t._file.addEventListener('change', ev => {
+                ev.stopPropagation();
+                if (t._file.files && t._file.files[0]) t.load(t._file.files[0]);
+            });
+            // Dropped files are handled here rather than by app-file-drop, which reads the whole file into memory.
+            let depth = 0;
+            t._drop.addEventListener('dragenter', ev => {
+                if (!ev.dataTransfer || !ev.dataTransfer.types.includes('Files')) return;
+                ev.preventDefault();
+                if (depth++ === 0) t._drop.setAttribute('dragging', '');
+            });
+            t._drop.addEventListener('dragover', ev => {
+                if (!ev.dataTransfer || !ev.dataTransfer.types.includes('Files')) return;
+                ev.preventDefault();
+                ev.dataTransfer.dropEffect = 'copy';
+            });
+            t._drop.addEventListener('dragleave', () => {
+                if (depth > 0 && --depth === 0) t._drop.removeAttribute('dragging');
+            });
+            t._drop.addEventListener('drop', ev => {
+                const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+                if (!file) return;
+                ev.preventDefault();
+                depth = 0;
+                t._drop.removeAttribute('dragging');
+                t.load(file);
+            });
+            for (const select of [t._format, t._resolution, t._fps, t._audio]) {
+                select.addEventListener('change', ev => {
+                    ev.stopPropagation();
+                    t._showPlan();
+                });
+            }
+            t._convert.addEventListener('click', () => t.convert());
+            t._cancel.addEventListener('click', () => { t._cancelled = true; });
+            t._name.addEventListener('input', ev => ev.stopPropagation());
+            t._download.addEventListener('click', () => t.download());
+        },
+        disconnected() {
+            this._cancelled = true;
+            if (this._outputUrl) URL.revokeObjectURL(this._outputUrl);
+        },
+        _setStatus(text, theme = 'info') {
+            const t = this;
+            t._status.textContent = text || '';
+            t._status.dataset.theme = theme;
+            t._status.hidden = !text;
+        },
+        _progressTo(done, total, label) {
+            const t = this;
+            t._progress.max = total || 1;
+            t._progress.value = Math.min(done, total || 1);
+            t._progressText.textContent = label || '';
+        },
+        /** Read a video's header (and for WebM or MKV, where its frames are) and show what it holds. */
+        async load(file) {
+            const t = this;
+            t._cancelled = true;
+            t._source = null;
+            t._about.hidden = true;
+            t._result.hidden = true;
+            t._fileName.textContent = file.name;
+            t._setStatus('Reading the video...');
+            const run = t._run = (t._run || 0) + 1;
+            try {
+                const head = new Uint8Array(await file.slice(0, 400).arrayBuffer());
+                const ts = (head[0] === 0x47 && head[188] === 0x47) || (head[4] === 0x47 && head[196] === 0x47);
+                const source = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3
+                    ? await t._readMkv(file, run)
+                    : ts ? await t._readTs(file, run) : await t._readMp4(file);
+                if (run !== t._run || !source) return;
+                const video = source.tracks.find(tr => tr.kind === 'video');
+                const audio = source.tracks.find(tr => tr.kind === 'audio');
+                if (!video && !audio) throw 'This file has no video or audio track.';
+                Object.assign(source, { file, video, audio });
+                for (const tr of source.tracks) tr.blob = tr.blob || file;
+                t._source = source;
+                t._showSource();
+                t._setStatus('');
+            } catch (ex) {
+                if (run !== t._run) return;
+                t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
+            }
+        },
+        async _readMp4(file) {
+            const boxes = await topBoxes(file);
+            if (!boxes.some(b => ['ftyp', 'moov', 'mdat', 'wide', 'free'].includes(b.type))) {
+                throw 'This is not a video this tool can read. Choose an MP4, MOV, M4V, WebM, MKV, or MPEG-TS file.';
+            }
+            const moovBox = boxes.find(b => b.type === 'moov');
+            if (!moovBox) throw 'This video has no movie header (moov). The file may be cut short, or still being recorded.';
+            const ftyp = boxes.find(b => b.type === 'ftyp');
+            let quicktime = !ftyp;
+            if (ftyp) quicktime = new TextDecoder().decode(new Uint8Array(await file.slice(ftyp.pos + 8, ftyp.pos + 12).arrayBuffer())) === 'qt  ';
+            const moov = new Uint8Array(await file.slice(moovBox.pos, moovBox.pos + moovBox.size).arrayBuffer());
+            const movie = JSON.parse(await webui.worker.mp4_read(moov, quicktime));
+            const moofs = boxes.filter(b => b.type === 'moof');
+            if (movie.fragmented || moofs.length) {
+                // A fragmented file: the samples are listed in moof boxes through the file. Read them all (they are
+                // small), and keep each track's sample table.
+                const all = new Uint8Array(moofs.reduce((n, b) => n + b.size, 0));
+                let at = 0;
+                for (const b of moofs) {
+                    all.set(new Uint8Array(await file.slice(b.pos, b.pos + b.size).arrayBuffer()), at);
+                    at += b.size;
+                }
+                const offsets = moofs.map(b => b.pos);
+                for (const track of movie.tracks) {
+                    if (track.kind !== 'video' && track.kind !== 'audio') continue;
+                    const samples = await webui.worker.mp4_fragment_samples(moov, quicktime, all, offsets, track.index);
+                    track.nativeSamples = samples;
+                    let bytes = 0, ticks = 0;
+                    for (let i = 0; i < samples.length; i += FIELDS) { bytes += samples[i + 1]; ticks += samples[i + 4]; }
+                    Object.assign(track, { sampleCount: samples.length / FIELDS, bytes, seconds: ticks / track.timescale, playSeconds: ticks / track.timescale });
+                }
+                movie.seconds = Math.max(movie.seconds || 0, ...movie.tracks.map(tr => tr.seconds || 0));
+                if (!movie.metadata.includes('Fragmented for streaming (rewritten as a normal file)')) movie.metadata.push('Fragmented for streaming (rewritten as a normal file)');
+            }
+            return { kind: 'mp4', format: quicktime ? 'mov' : 'mp4', label: quicktime ? 'MOV' : 'MP4', moov, quicktime, seconds: movie.seconds, metadata: movie.metadata, tracks: movie.tracks };
+        },
+        /** Feed the file to the worker's Matroska reader a chunk at a time, going where it asks. */
+        async _readMkv(file, run) {
+            const t = this;
+            await webui.worker.mkv_begin();
+            let at = 0, need = 0;
+            while (at < file.size) {
+                if (run !== t._run) return null;
+                const end = Math.min(file.size, at + Math.max(CHUNK, need));
+                const bytes = new Uint8Array(await file.slice(at, end).arrayBuffer());
+                const [next, n] = await webui.worker.mkv_feed(bytes, at);
+                if (next < 0 || (next <= at && end >= file.size)) break;
+                if (next === at && n <= end - at) throw 'The video file is damaged and could not be read.';
+                at = next;
+                need = n;
+                if (file.size > CHUNK) t._setStatus(`Reading the video... ${Math.round(Math.min(at, file.size) / file.size * 100)}%`);
+            }
+            const info = JSON.parse(await webui.worker.mkv_finish());
+            for (const track of info.tracks) {
+                if (track.kind === 'video' || track.kind === 'audio') track.frames = await webui.worker.mkv_samples(track.index);
+            }
+            const webm = info.docType === 'webm';
+            return { kind: 'mkv', format: webm ? 'webm' : 'mkv', label: webm ? 'WebM' : 'MKV', seconds: info.seconds, metadata: info.metadata, tracks: info.tracks };
+        },
+        /** Feed a transport stream to the worker a chunk at a time, keeping the frames it rebuilds in Blobs. */
+        async _readTs(file, run) {
+            const t = this;
+            await webui.worker.ts_begin();
+            const stores = new Map();
+            const lists = new Map();
+            const take = bytes => {
+                const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+                for (let at = 0; at + 30 <= bytes.length;) {
+                    const track = bytes[at], key = bytes[at + 1];
+                    const pts = view.getFloat64(at + 2, true), duration = view.getFloat64(at + 18, true);
+                    const size = view.getUint32(at + 26, true);
+                    if (!stores.has(track)) { stores.set(track, new FrameStore()); lists.set(track, []); }
+                    const offset = stores.get(track).add(bytes.slice(at + 30, at + 30 + size));
+                    lists.get(track).push(offset, size, pts, 0, duration, key);
+                    at += 30 + size;
+                }
+            };
+            let at = 0;
+            while (at < file.size) {
+                if (run !== t._run) return null;
+                const end = Math.min(file.size, at + CHUNK);
+                const out = await webui.worker.ts_feed(new Uint8Array(await file.slice(at, end).arrayBuffer()), at);
+                const next = new DataView(out.buffer, out.byteOffset, 8).getFloat64(0, true);
+                take(out.subarray(8));
+                if (next <= at) break;
+                at = next;
+                if (file.size > CHUNK) t._setStatus(`Reading the video... ${Math.round(Math.min(at, file.size) / file.size * 100)}%`);
+            }
+            take(await webui.worker.ts_finish());
+            const info = JSON.parse(await webui.worker.ts_info());
+            // Transport streams rarely start at zero, so move every track back by the earliest time.
+            let start = Infinity;
+            for (const list of lists.values()) for (let i = 2; i < list.length; i += FIELDS) start = Math.min(start, list[i]);
+            if (!Number.isFinite(start)) start = 0;
+            for (const track of info.tracks) {
+                const frames = Float64Array.from(lists.get(track.index) || []);
+                for (let i = 2; i < frames.length; i += FIELDS) frames[i] -= start;
+                track.frames = frames;
+                track.blob = stores.get(track.index).finish();
+            }
+            const seconds = Math.max(0, ...info.tracks.map(tr => tr.seconds));
+            return { kind: 'ts', format: 'mp4', label: 'MPEG-TS', seconds, metadata: info.metadata, tracks: info.tracks, skipped: info.skipped };
+        },
+        _showSource() {
+            const t = this;
+            const { file, seconds, video, audio, metadata, format, label } = t._source;
+            const facts = [label, formatBytes(file.size), formatTime(seconds)];
+            if (t._source.skipped && t._source.skipped.length) facts.push(`left out: ${t._source.skipped.join('; ')}`);
+            if (video) {
+                const [w, h] = video.rotation % 180 ? [video.codedHeight, video.codedWidth] : [video.codedWidth, video.codedHeight];
+                facts.push(`${w} × ${h} ${codecName(video.codecString)} video${video.rotation ? `, turned ${video.rotation}°` : ''}`);
+            }
+            if (audio) facts.push(`${channelName(audio.channels)} ${codecName(audio.codecString)} audio, ${Math.round(audio.sampleRate)} Hz`);
+            else facts.push('no audio');
+            t._summary.textContent = facts.join(' · ');
+            t._metadata.replaceChildren(...(metadata.length ? metadata : ['None found']).map(item => webui.create('li', { text: item })));
+            t._format.value = format;
+            const short = video ? Math.min(video.codedWidth, video.codedHeight) : 0;
+            const options = [webui.create('option', { value: '0', text: video ? `Original (${short}p)` : 'No video' })];
+            for (const height of HEIGHTS) {
+                if (video && height < short) options.push(webui.create('option', { value: `${height}`, text: `${height}p` }));
+            }
+            t._resolution.replaceChildren(...options);
+            t._resolution.disabled = !video;
+            const fps = video ? video.sampleCount / Math.max(0.001, video.seconds || t._source.seconds) : 0;
+            const rates = [webui.create('option', { value: '0', text: video ? `Original (${Math.round(fps * 100) / 100} fps)` : 'No video' })];
+            for (const rate of FRAME_RATES) {
+                if (video && rate < fps - 0.5) rates.push(webui.create('option', { value: `${rate}`, text: `${rate} fps` }));
+            }
+            t._fps.replaceChildren(...rates);
+            t._fps.disabled = !video;
+            for (const option of t._format.querySelectorAll('option')) {
+                const f = FORMATS[option.value];
+                // Audio-only formats need audio. Video formats can hold audio alone too.
+                option.disabled = !!f.audioOnly && !audio;
+            }
+            const audioOptions = [webui.create('option', { value: 'keep', text: audio ? `Original (${channelName(audio.channels)})` : 'No audio' })];
+            if (audio) {
+                if (audio.channels !== 2) audioOptions.push(webui.create('option', { value: '2', text: 'Stereo' }));
+                if (audio.channels !== 1) audioOptions.push(webui.create('option', { value: '1', text: 'Mono' }));
+                audioOptions.push(webui.create('option', { value: 'none', text: 'Remove audio' }));
+            }
+            t._audio.replaceChildren(...audioOptions);
+            t._audio.disabled = !audio;
+            t._name.value = file.name.replace(/\.[^.]+$/, '') || 'video';
+            t._about.hidden = false;
+            t._showPlan();
+        },
+        /**
+         * What happens to each track for the chosen settings: copied, re-encoded (and why), or left out.
+         * A track is re-encoded when its size or channels change, or when the new format can't hold its codec.
+         */
+        _decide() {
+            const t = this;
+            const s = t._source;
+            const format = FORMATS[t._format.value] ? t._format.value : s.format;
+            const audioOnly = !!FORMATS[format].audioOnly;
+            const height = s.video && !audioOnly ? parseInt(t._resolution.value) || 0 : 0;
+            const fps = s.video && !audioOnly ? parseFloat(t._fps.value) || 0 : 0;
+            const channels = !s.audio || t._audio.value === 'keep' ? 0 : t._audio.value === 'none' ? -1 : parseInt(t._audio.value);
+            // MP4 and MOV copy any track of another MP4 or MOV exactly, sample tables and all.
+            const native = s.kind === 'mp4' && (format === 'mp4' || format === 'mov' || format === 'm4a');
+            const holds = (kind, track) => native || HOLDS[format][kind].includes(family(track.codecString));
+            const plan = { format, audioOnly, video: null, audio: null };
+            if (s.video && !audioOnly) {
+                const encodeAs = format === 'webm' ? 'vp9' : 'h264';
+                if (height || fps) plan.video = { action: 'encode', height, fps, encodeAs };
+                else if (!holds('video', s.video)) plan.video = { action: 'encode', height: 0, encodeAs, reason: `${FORMATS[format].label} can't hold ${codecName(s.video.codecString)} video` };
+                else plan.video = { action: 'copy' };
+            }
+            if (s.audio && channels >= 0) {
+                const encodeAs = format === 'webm' || format === 'weba' ? ['opus'] : ['mp4a.40.2', 'opus'];
+                if (format === 'wav') plan.audio = { action: 'pcm', channels: channels || s.audio.channels };
+                else if (channels) plan.audio = { action: 'encode', channels, encodeAs };
+                else if (!holds('audio', s.audio)) plan.audio = { action: 'encode', channels: Math.min(2, s.audio.channels || 2), encodeAs, reason: `${FORMATS[format].label} can't hold ${codecName(s.audio.codecString)} audio` };
+                else plan.audio = { action: 'copy' };
+            }
+            return plan;
+        },
+        _showPlan() {
+            const t = this;
+            if (!t._source) return;
+            const plan = t._decide();
+            const steps = [];
+            const reasons = [];
+            const v = plan.video, a = plan.audio;
+            if (v && v.action === 'encode') {
+                const as = v.encodeAs === 'vp9' ? 'VP9' : 'H.264';
+                const at = [v.height ? `${v.height}p` : '', v.fps ? `${v.fps} fps` : ''].filter(Boolean).join(' and ');
+                steps.push(at ? `re-encode the video at ${at} (${as})` : `re-encode the video as ${as}`);
+                if (v.reason) reasons.push(v.reason);
+            }
+            if (plan.audioOnly) {
+                if (!t._source.audio) {
+                    t._plan.textContent = 'This video has no audio to save.';
+                    t._convert.disabled = true;
+                    return;
+                }
+                if (t._source.video) steps.push('leave out the video');
+            }
+            t._convert.disabled = false;
+            if (a && a.action === 'pcm') steps.push(`decode the audio to uncompressed WAV (${channelName(a.channels)})`);
+            if (a && a.action === 'encode') {
+                steps.push(a.reason ? `re-encode the audio as ${a.encodeAs[0] === 'opus' ? 'Opus' : 'AAC or Opus'}` : `mix the audio to ${channelName(a.channels)}`);
+                if (a.reason) reasons.push(a.reason);
+            }
+            if (t._source.audio && !a && !plan.audioOnly) steps.push('remove the audio');
+            if (plan.format !== t._source.format || t._source.kind === 'ts') steps.push(`save it as ${FORMATS[plan.format].label}`);
+            t._plan.textContent = steps.length
+                ? `This will ${steps.join(', ')}, and remove the metadata.${reasons.length ? ` ${reasons.join('. ')}.` : ''} Anything not re-encoded is copied without any loss.`
+                : 'Only the metadata will be removed. The video and audio are copied as they are, without any loss.';
+            t._convert.textContent = steps.length ? 'Convert' : 'Remove Metadata';
+        },
+        /** Convert with the chosen settings, then show the result. */
+        async convert() {
+            const t = this;
+            if (!t._source || t._busy) return;
+            const source = t._source;
+            const plan = t._decide();
+            t._busy = true;
+            t._cancelled = false;
+            t._convert.disabled = true;
+            t._result.hidden = true;
+            t._progressBox.hidden = false;
+            t._progressTo(0, 1, '');
+            t._setStatus('');
+            t._notes = [];
+            const started = performance.now();
+            if (source.skipped && source.skipped.length) t._notes.push(...source.skipped.map(x => `Left out: ${x}.`));
+            try {
+                const tracks = [];
+                if (plan.video) tracks.push(plan.video.action === 'copy' ? await t._copyTrack(source, source.video) : await t._encodeVideo(source, plan.video));
+                if (plan.audio && plan.audio.action === 'pcm') {
+                    const blob = await t._buildWav(source, plan.audio);
+                    t._show(blob, plan.format, performance.now() - started);
+                    return;
+                }
+                if (plan.audio) tracks.push(plan.audio.action === 'copy' ? await t._copyTrack(source, source.audio) : await t._encodeAudio(source, plan.audio));
+                if (t._cancelled) throw 'Cancelled.';
+                const blob = ['mp4', 'mov', 'm4a'].includes(plan.format)
+                    ? await t._buildMp4(source, tracks, plan.format === 'mov' ? 'mov' : plan.format === 'm4a' ? 'm4a' : 'mp4')
+                    : await t._buildMkv(source, tracks, plan.format === 'webm' || plan.format === 'weba');
+                t._show(blob, plan.format, performance.now() - started);
+            } catch (ex) {
+                t._setStatus(`${ex && ex.message ? ex.message : ex}`, ex === 'Cancelled.' ? 'info' : 'danger');
+            } finally {
+                t._busy = false;
+                t._convert.disabled = false;
+                t._progressBox.hidden = true;
+            }
+        },
+        /** A source track's frames by presentation time in microseconds, from either kind of file. */
+        async _framesOf(source, track) {
+            if (track.frames) return track.frames;
+            const ts = track.timescale;
+            const settings = JSON.parse(await webui.worker.mp4_track_settings(source.moov, source.quicktime, track.index));
+            const native = track.nativeSamples || await webui.worker.mp4_samples(source.moov, source.quicktime, track.index);
+            // Presentation starts where the edit list says, such as after AAC's priming samples.
+            const edit = (settings.edits || []).find(e => e[1] >= 0);
+            const shift = edit ? edit[1] : 0;
+            const frames = new Float64Array(native.length);
+            for (let i = 0; i < native.length; i += FIELDS) {
+                frames.set([native[i], native[i + 1], (native[i + 2] + native[i + 3] - shift) * 1e6 / ts, 0, native[i + 4] * 1e6 / ts, native[i + 5]], i);
+            }
+            track.frames = frames;
+            return frames;
+        },
+        /** A track copied as it is. MP4 to MP4 or MOV keeps the original sample tables exactly. */
+        async _copyTrack(source, track) {
+            const out = {
+                video: track.kind === 'video',
+                codec: track.codecString,
+                description: new Uint8Array(track.description || []),
+                width: track.codedWidth,
+                height: track.codedHeight,
+                displayWidth: track.width,
+                displayHeight: track.height,
+                rotation: track.rotation || 0,
+                sampleRate: track.sampleRate,
+                channels: track.channels,
+                language: track.language || 'und',
+                playSeconds: track.playSeconds || track.seconds,
+                codecDelayUs: track.codecDelayUs || 0,
+                frames: await this._framesOf(source, track),
+                blob: track.blob || source.file,
+            };
+            if (source.kind === 'mp4') {
+                out.native = {
+                    settings: JSON.parse(await webui.worker.mp4_track_settings(source.moov, source.quicktime, track.index)),
+                    entry: await webui.worker.mp4_track_entry(source.moov, source.quicktime, track.index),
+                    samples: track.nativeSamples || await webui.worker.mp4_samples(source.moov, source.quicktime, track.index),
+                };
+            }
+            return out;
+        },
+        /** Decode the video, scale each frame when asked, and encode it as H.264 or VP9. */
+        async _encodeVideo(source, plan) {
+            const t = this;
+            const track = source.video;
+            if (typeof VideoDecoder === 'undefined' || typeof VideoEncoder === 'undefined') {
+                throw 'This browser can\'t re-encode video. Try a current version of Chrome, Edge, Firefox, or Safari.';
+            }
+            const decoderConfig = { codec: track.codecString, codedWidth: track.codedWidth, codedHeight: track.codedHeight };
+            if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
+            const supported = track.codecString && await VideoDecoder.isConfigSupported(decoderConfig).then(r => r.supported, () => false);
+            if (!supported) {
+                throw `This browser can't decode ${codecName(track.codecString)} video, so it can't re-encode it. Keep the original resolution and choose a format that can hold ${codecName(track.codecString)}, such as MKV, to remove the metadata only, or try another browser.`;
+            }
+            const frames = await t._framesOf(source, track);
+            const count = frames.length / FIELDS;
+            const scale = plan.height ? plan.height / Math.min(track.codedWidth, track.codedHeight) : 1;
+            const width = even(track.codedWidth * scale), height = even(track.codedHeight * scale);
+            const seconds = Math.max(0.001, track.seconds || source.seconds);
+            const sourceRate = count / seconds;
+            const framerate = plan.fps || sourceRate;
+            const interval = plan.fps ? 1e6 / plan.fps : 0;
+            let nextTime = null;
+            const sourceBitrate = track.bytes * 8 / seconds;
+            // A different codec at the same size gets the same bits as the original, plus a little.
+            const config = await videoConfig(plan.encodeAs, width, height, framerate, sourceBitrate * scale * scale * 1.2);
+            if (!config) throw `This browser can't encode ${plan.encodeAs === 'vp9' ? 'VP9' : 'H.264'} video at ${width} × ${height}.`;
+            const canvas = new OffscreenCanvas(width, height);
+            const context = canvas.getContext('2d');
+            context.imageSmoothingQuality = 'high';
+            const store = new FrameStore();
+            const list = [];
+            let description = null;
+            let failure = null;
+            let done = 0, kept = 0;
+            const gop = Math.max(1, Math.round(framerate * 2));
+            const encoder = new VideoEncoder({
+                output: (chunk, meta) => {
+                    if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
+                    const data = new Uint8Array(chunk.byteLength);
+                    chunk.copyTo(data);
+                    list.push(store.add(data), data.length, chunk.timestamp, 0, chunk.duration || 0, chunk.type === 'key' ? 1 : 0);
+                },
+                error: e => { failure = failure || e; },
+            });
+            encoder.configure(config);
+            const decoder = new VideoDecoder({
+                output: frame => {
+                    done++;
+                    // A lower frame rate keeps one frame each interval, evenly spaced, and drops the rest.
+                    if (interval) {
+                        if (nextTime === null) nextTime = frame.timestamp;
+                        if (frame.timestamp + interval / 4 < nextTime) {
+                            frame.close();
+                            return;
+                        }
+                        nextTime += interval;
+                        while (nextTime <= frame.timestamp) nextTime += interval;
+                    }
+                    context.drawImage(frame, 0, 0, width, height);
+                    const scaled = new VideoFrame(canvas, { timestamp: frame.timestamp, duration: interval || frame.duration || undefined });
+                    frame.close();
+                    encoder.encode(scaled, { keyFrame: kept % gop === 0 });
+                    scaled.close();
+                    kept++;
+                    if (done % 10 === 0) t._progressTo(done, count, `Video: frame ${done} of ${count}`);
+                },
+                error: e => { failure = failure || e; },
+            });
+            decoder.configure(decoderConfig);
+            await eachFrame(track.blob || source.file, frames, async (i, data) => {
+                if (failure) throw failure;
+                await room(decoder, 'decodeQueueSize');
+                await room(encoder, 'encodeQueueSize');
+                const at = i * FIELDS;
+                decoder.decode(new EncodedVideoChunk({ type: frames[at + 5] ? 'key' : 'delta', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
+            }, () => t._cancelled || !!failure);
+            if (!t._cancelled && !failure) {
+                await decoder.flush();
+                await encoder.flush();
+            }
+            decoder.close();
+            encoder.close();
+            if (failure) throw `The video could not be converted: ${failure.message || failure}`;
+            if (t._cancelled) throw 'Cancelled.';
+            const ratio = (track.width && track.codedWidth) ? track.width / track.codedWidth : 1;
+            return {
+                video: true,
+                codec: config.codec,
+                description: description || new Uint8Array(),
+                width, height,
+                displayWidth: Math.round(width * ratio),
+                displayHeight: height,
+                rotation: track.rotation || 0,
+                language: track.language || 'und',
+                frames: Float64Array.from(list),
+                blob: store.finish(),
+            };
+        },
+        /** Decode the audio, mix it to one or two channels, and encode it as AAC or Opus. */
+        async _encodeAudio(source, plan) {
+            const t = this;
+            const track = source.audio;
+            if (typeof AudioDecoder === 'undefined' || typeof AudioEncoder === 'undefined') {
+                throw 'This browser can\'t re-encode audio. Try a current version of Chrome, Edge, Firefox, or Safari.';
+            }
+            const decoderConfig = { codec: track.codecString, sampleRate: Math.round(track.sampleRate), numberOfChannels: track.channels };
+            if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
+            const supported = track.codecString && await AudioDecoder.isConfigSupported(decoderConfig).then(r => r.supported, () => false);
+            if (!supported) {
+                throw `This browser can't decode ${codecName(track.codecString)} audio, so it can't re-encode it. Keep the original audio, and choose a format that can hold it, such as MKV.`;
+            }
+            const config = await audioConfig(plan.encodeAs, Math.round(track.sampleRate), plan.channels);
+            if (!config) throw `This browser can't encode ${plan.encodeAs.map(codecName).join(' or ')} audio.`;
+            const frames = await t._framesOf(source, track);
+            const count = frames.length / FIELDS;
+            const store = new FrameStore();
+            const list = [];
+            let description = null;
+            let failure = null;
+            const encoder = new AudioEncoder({
+                output: (chunk, meta) => {
+                    if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
+                    const data = new Uint8Array(chunk.byteLength);
+                    chunk.copyTo(data);
+                    list.push(store.add(data), data.length, chunk.timestamp, 0, chunk.duration || 0, 1);
+                },
+                error: e => { failure = failure || e; },
+            });
+            encoder.configure(config);
+            const decoder = new AudioDecoder({
+                output: data => {
+                    // Leave out audio before time zero, such as AAC's priming samples, which the original's edit
+                    // list hid. Kept, it would start the new audio early.
+                    const skip = data.timestamp < 0 ? Math.min(data.numberOfFrames, Math.round(-data.timestamp * data.sampleRate / 1e6)) : 0;
+                    const n = data.numberOfFrames - skip;
+                    if (n <= 0) {
+                        data.close();
+                        return;
+                    }
+                    const planes = [];
+                    for (let c = 0; c < data.numberOfChannels; c++) {
+                        const plane = new Float32Array(n);
+                        data.copyTo(plane, { planeIndex: c, format: 'f32-planar', frameOffset: skip, frameCount: n });
+                        planes.push(plane);
+                    }
+                    const timestamp = skip ? 0 : data.timestamp;
+                    const mixed = new AudioData({ format: 'f32-planar', sampleRate: data.sampleRate, numberOfFrames: n, numberOfChannels: plan.channels, timestamp, data: mixChannels(planes, n, plan.channels) });
+                    data.close();
+                    encoder.encode(mixed);
+                    mixed.close();
+                },
+                error: e => { failure = failure || e; },
+            });
+            decoder.configure(decoderConfig);
+            let done = 0;
+            await eachFrame(track.blob || source.file, frames, async (i, data) => {
+                if (failure) throw failure;
+                await room(decoder, 'decodeQueueSize');
+                await room(encoder, 'encodeQueueSize');
+                const at = i * FIELDS;
+                decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
+                if (++done % 50 === 0) t._progressTo(done, count, `Audio: ${Math.round(done / count * 100)}%`);
+            }, () => t._cancelled || !!failure);
+            if (!t._cancelled && !failure) {
+                await decoder.flush();
+                await encoder.flush();
+            }
+            decoder.close();
+            encoder.close();
+            if (failure) throw `The audio could not be converted: ${failure.message || failure}`;
+            if (t._cancelled) throw 'Cancelled.';
+            const opus = config.codec === 'opus';
+            if (opus && plan.encodeAs.includes('mp4a.40.2')) t._notes.push('The audio was encoded as Opus, since this browser cannot encode AAC. Most current players play it; for older ones, use Chrome or Edge on Windows or a Mac, or Safari.');
+            return {
+                video: false,
+                codec: opus ? 'opus' : config.codec,
+                description: description || new Uint8Array(),
+                // Opus always runs at 48 kHz; AAC keeps the source rate.
+                sampleRate: opus ? 48000 : Math.round(track.sampleRate),
+                channels: plan.channels,
+                language: track.language || 'und',
+                playSeconds: track.playSeconds || track.seconds,
+                frames: Float64Array.from(list),
+                blob: store.finish(),
+            };
+        },
+        /** The bytes of one frame of an output track: from the encoder, or a slice of the original file. */
+        _part(source, track, i, frames) {
+            const offset = frames[i * FIELDS], size = frames[i * FIELDS + 1];
+            return (track.blob || source.file).slice(offset, offset + size);
+        },
+        /** An MP4 or MOV file: the new header, then each run of samples. */
+        async _buildMp4(source, tracks, brand) {
+            const quicktime = brand === 'mov';
+            const t = this;
+            const built = [];
+            for (const tr of tracks) {
+                if (tr.native) {
+                    built.push({ settings: tr.native.settings, entry: tr.native.entry, samples: tr.native.samples, track: tr });
+                    continue;
+                }
+                const opus = family(tr.codec) === 'opus';
+                const timescale = tr.video ? 90000 : opus ? 48000 : Math.round(tr.sampleRate) || 48000;
+                const { samples, first } = mp4Samples(tr.frames, timescale);
+                const settings = {
+                    video: tr.video,
+                    timescale,
+                    language: packLanguage(tr.language),
+                    matrix: matrixFor(tr.rotation || 0, tr.width || 0, tr.height || 0),
+                    width: tr.video ? Math.round((tr.displayWidth || tr.width) * 65536) : 0,
+                    height: tr.video ? Math.round((tr.displayHeight || tr.height) * 65536) : 0,
+                    edits: [],
+                    editTimescale: 1000,
+                };
+                if (!tr.video) {
+                    // Skip the codec's start-up delay (Opus's pre-skip, or audio before time zero), and end where the
+                    // original audio ends rather than at the encoder's padding, so sound stays in step with the picture.
+                    let skip = opus ? opusPreSkip(tr.description) : 0;
+                    if (first < 0) skip += -first;
+                    if (skip > 0) settings.edits = [[Math.round((tr.playSeconds || 0) * 1000), skip, 0x10000]];
+                }
+                let entry;
+                try {
+                    entry = await webui.worker.mp4_sample_entry(tr.codec, tr.description, tr.width || 0, tr.height || 0, tr.channels || 0, tr.video ? 0 : (opus ? 48000 : Math.round(tr.sampleRate)));
+                } catch (ex) {
+                    throw `${codecName(tr.codec)} can't be written to ${quicktime ? 'MOV' : 'MP4'}: ${ex}`;
+                }
+                built.push({ settings, entry, samples, track: tr });
+            }
+            const spec = { quicktime, brand, tracks: built.map(b => ({ ...b.settings, entryLength: b.entry.length, sampleCount: b.samples.length / FIELDS })) };
+            const entries = new Uint8Array(built.reduce((n, b) => n + b.entry.length, 0));
+            let at = 0;
+            for (const b of built) { entries.set(b.entry, at); at += b.entry.length; }
+            const samples = new Float64Array(built.reduce((n, b) => n + b.samples.length, 0));
+            at = 0;
+            for (const b of built) { samples.set(b.samples, at); at += b.samples.length; }
+            const out = await webui.worker.mp4_header(JSON.stringify(spec), entries, samples);
+            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+            const headerLength = view.getUint32(0);
+            const parts = [out.slice(4, 4 + headerLength)];
+            for (let pos = 4 + headerLength; pos + 12 <= out.length; pos += 12) {
+                const b = built[view.getUint32(pos)];
+                const first = view.getUint32(pos + 4), count = view.getUint32(pos + 8);
+                const blob = b.track.native ? source.file : (b.track.blob || source.file);
+                // Copied samples that sit next to each other in the original become one slice.
+                let start = -1, end = -1;
+                for (let i = first; i < first + count; i++) {
+                    const offset = b.samples[i * FIELDS], size = b.samples[i * FIELDS + 1];
+                    if (offset === end) { end += size; continue; }
+                    if (start >= 0) parts.push(blob.slice(start, end));
+                    start = offset;
+                    end = offset + size;
+                }
+                if (start >= 0) parts.push(blob.slice(start, end));
+            }
+            return new Blob(parts, { type: brand === 'm4a' ? 'audio/mp4' : quicktime ? 'video/quicktime' : 'video/mp4' });
+        },
+        /** A WebM or MKV file, laid out by the worker, with each frame put in its place. */
+        async _buildMkv(source, tracks, webm) {
+            const t = this;
+            const spec = {
+                webm,
+                tracks: tracks.map(tr => {
+                    const opus = family(tr.codec) === 'opus';
+                    const delayUs = opus ? (tr.codecDelayUs || opusPreSkip(tr.description) * 1e6 / 48000) : 0;
+                    return {
+                        video: tr.video,
+                        codec: tr.codec,
+                        privateLength: tr.description.length,
+                        language: tr.language || 'und',
+                        width: tr.width || 0,
+                        height: tr.height || 0,
+                        displayWidth: tr.displayWidth || 0,
+                        displayHeight: tr.displayHeight || 0,
+                        rotation: tr.rotation || 0,
+                        sampleRate: tr.sampleRate || 48000,
+                        channels: tr.channels || 0,
+                        codecDelayNs: Math.round(delayUs * 1000),
+                        seekPreRollNs: opus ? 80000000 : 0,
+                        sampleCount: tr.frames.length / FIELDS,
+                    };
+                }),
+            };
+            const privates = new Uint8Array(tracks.reduce((n, tr) => n + tr.description.length, 0));
+            let at = 0;
+            for (const tr of tracks) { privates.set(tr.description, at); at += tr.description.length; }
+            const frames = new Float64Array(tracks.reduce((n, tr) => n + tr.frames.length, 0));
+            at = 0;
+            for (const tr of tracks) { frames.set(tr.frames, at); at += tr.frames.length; }
+            const out = await webui.worker.mkv_write(JSON.stringify(spec), privates, frames);
+            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+            const parts = [];
+            for (let pos = 0; pos < out.length;) {
+                if (out[pos] === 0) {
+                    const length = view.getUint32(pos + 1);
+                    parts.push(out.subarray(pos + 5, pos + 5 + length));
+                    pos += 5 + length;
+                } else {
+                    const tr = tracks[view.getUint32(pos + 1)];
+                    parts.push(t._part(source, tr, view.getUint32(pos + 5), tr.frames));
+                    pos += 9;
+                }
+            }
+            const audioOnly = tracks.every(tr => !tr.video);
+            return new Blob(parts, { type: webm ? (audioOnly ? 'audio/webm' : 'video/webm') : 'video/x-matroska' });
+        },
+        /** Decode the audio to 16-bit PCM and write it as a WAV file, mixing channels when asked. */
+        async _buildWav(source, plan) {
+            const t = this;
+            const track = source.audio;
+            if (typeof AudioDecoder === 'undefined') throw 'This browser can\'t decode audio. Try a current version of Chrome, Edge, Firefox, or Safari.';
+            const decoderConfig = { codec: track.codecString, sampleRate: Math.round(track.sampleRate), numberOfChannels: track.channels };
+            if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
+            const supported = track.codecString && await AudioDecoder.isConfigSupported(decoderConfig).then(r => r.supported, () => false);
+            if (!supported) throw `This browser can't decode ${codecName(track.codecString)} audio, so it can't make a WAV file.`;
+            const frames = await t._framesOf(source, track);
+            const count = frames.length / FIELDS;
+            const channels = plan.channels;
+            const rate = Math.round(track.sampleRate);
+            // Stop where the original's audio ends, leaving out any padding after it.
+            let left = Math.round((track.playSeconds || track.seconds || source.seconds) * rate);
+            const store = new FrameStore();
+            let failure = null;
+            const decoder = new AudioDecoder({
+                output: data => {
+                    const skip = data.timestamp < 0 ? Math.min(data.numberOfFrames, Math.round(-data.timestamp * data.sampleRate / 1e6)) : 0;
+                    const n = Math.min(data.numberOfFrames - skip, left);
+                    if (n <= 0) {
+                        data.close();
+                        return;
+                    }
+                    const planes = [];
+                    for (let c = 0; c < data.numberOfChannels; c++) {
+                        const plane = new Float32Array(n);
+                        data.copyTo(plane, { planeIndex: c, format: 'f32-planar', frameOffset: skip, frameCount: n });
+                        planes.push(plane);
+                    }
+                    data.close();
+                    left -= n;
+                    // Keep every channel when their number doesn't change, or mix to mono or stereo.
+                    const out = channels === planes.length ? planes : (() => {
+                        const mixed = mixChannels(planes, n, channels);
+                        return channels === 2 ? [mixed.subarray(0, n), mixed.subarray(n)] : [mixed];
+                    })();
+                    const pcm = new Int16Array(n * out.length);
+                    for (let i = 0; i < n; i++) {
+                        for (let c = 0; c < out.length; c++) {
+                            const v = Math.max(-1, Math.min(1, out[c][i]));
+                            pcm[i * out.length + c] = v < 0 ? v * 0x8000 : v * 0x7fff;
+                        }
+                    }
+                    store.add(new Uint8Array(pcm.buffer));
+                },
+                error: e => { failure = failure || e; },
+            });
+            decoder.configure(decoderConfig);
+            let done = 0;
+            await eachFrame(track.blob || source.file, frames, async (i, data) => {
+                if (failure) throw failure;
+                await room(decoder, 'decodeQueueSize');
+                const at = i * FIELDS;
+                decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
+                if (++done % 50 === 0) t._progressTo(done, count, `Audio: ${Math.round(done / count * 100)}%`);
+            }, () => t._cancelled || !!failure);
+            if (!t._cancelled && !failure) await decoder.flush();
+            decoder.close();
+            if (failure) throw `The audio could not be decoded: ${failure.message || failure}`;
+            if (t._cancelled) throw 'Cancelled.';
+            const data = store.finish();
+            // The WAV header: RIFF, a fmt chunk for 16-bit PCM, and the data chunk's size. WAV has no place for
+            // a comment players show, so nothing else is added.
+            const header = new DataView(new ArrayBuffer(44));
+            const text = (at, value) => [...value].forEach((c, i) => header.setUint8(at + i, c.charCodeAt(0)));
+            text(0, 'RIFF');
+            header.setUint32(4, 36 + data.size, true);
+            text(8, 'WAVE');
+            text(12, 'fmt ');
+            header.setUint32(16, 16, true);
+            header.setUint16(20, 1, true);
+            header.setUint16(22, channels, true);
+            header.setUint32(24, rate, true);
+            header.setUint32(28, rate * channels * 2, true);
+            header.setUint16(32, channels * 2, true);
+            header.setUint16(34, 16, true);
+            text(36, 'data');
+            header.setUint32(40, data.size, true);
+            return new Blob([header.buffer, data], { type: 'audio/wav' });
+        },
+        _show(blob, format, ms) {
+            const t = this;
+            t.output = blob;
+            t._outputFormat = format;
+            if (t._outputUrl) URL.revokeObjectURL(t._outputUrl);
+            t._outputUrl = URL.createObjectURL(blob);
+            t._preview.src = t._outputUrl;
+            const before = t._source.file.size;
+            const change = blob.size <= before ? `${Math.round((1 - blob.size / before) * 100)}% smaller` : `${Math.round((blob.size / before - 1) * 100)}% larger`;
+            t._resultText.textContent = [`Done in ${(ms / 1000).toFixed(1)} s. ${formatBytes(before)} → ${formatBytes(blob.size)} (${change}).`, ...t._notes].join(' ');
+            t._result.hidden = false;
+            t.dispatchEvent(new CustomEvent('converted', { bubbles: true, detail: { size: blob.size, format } }));
+        },
+        download() {
+            const t = this;
+            if (!t.output) return;
+            const ext = FORMATS[t._outputFormat].ext;
+            const base = `${t._name.value || ''}`.trim().replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(mp4|mov|m4v|webm|mkv|m4a|wav|ts|mts|m2ts)$/i, '') || 'video';
+            const link = webui.create('a', { href: t._outputUrl, download: `${base}.${ext}` });
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+        },
+        shadowTemplate: `
+<div class="pick">
+<label class="file-button">Choose a Video<input type="file" accept="${ACCEPT}"></label>
+<span class="file-name">MP4, MOV, M4V, WebM, MKV, or MPEG-TS. Or drop one here.</span>
+</div>
+<p class="status" role="status" hidden></p>
+<div class="about" hidden>
+<p class="summary"></p>
+<div class="metadata-box">
+<p class="note">Unnecessary metadata is always removed, such as location, camera and phone details, dates, titles, chapters, attached files, and data other apps add. The rotation and what playback needs are kept. The new file is marked as edited with ApTul (aptul.com).</p>
+<p class="found">Found in this video:</p>
+<ul class="metadata"></ul>
+</div>
+<div class="settings">
+<label><span>Format</span><select class="format"><optgroup label="Video"><option value="mp4">MP4</option><option value="mov">MOV</option><option value="webm">WebM</option><option value="mkv">MKV</option></optgroup><optgroup label="Audio only"><option value="m4a">M4A</option><option value="weba">WebM audio</option><option value="wav">WAV</option></optgroup></select></label>
+<label><span>Resolution</span><select class="resolution"></select></label>
+<label><span>Frame rate</span><select class="fps"></select></label>
+<label><span>Audio</span><select class="audio"></select></label>
+</div>
+<p class="plan" aria-live="polite"></p>
+<div class="buttons"><button type="button" class="convert">Remove Metadata</button></div>
+<div class="progress" hidden>
+<progress value="0" max="1"></progress>
+<span class="progress-text" aria-live="polite"></span>
+<button type="button" class="cancel">Cancel</button>
+</div>
+</div>
+<div class="result" hidden>
+<p class="result-text" aria-live="polite"></p>
+<video controls preload="metadata"></video>
+<div class="actions">
+<label class="name-box"><span>File name</span><input class="name" type="text" spellcheck="false"></label>
+<button type="button" class="download">Download</button>
+</div>
+</div>
+<style type="text/css">
+:host { display:flex; flex-direction:column; gap:var(--padding, 0.5rem); }
+[hidden] { display:none !important; }
+.pick { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:1rem; padding:1.5rem; border:2px dashed color-mix(in srgb, currentColor 35%, transparent); border-radius:var(--corners, 3px); }
+.pick[dragging] { border-color:var(--color-button, #0b78ce); background-color:color-mix(in srgb, var(--color-button, #0b78ce) 15%, transparent); }
+button, .file-button { font:inherit; padding:0.45em 1.1em; border-radius:var(--corners, 3px); border:1px solid color-mix(in srgb, currentColor 30%, transparent); background-color:transparent; color:inherit; cursor:pointer; }
+.file-button, button.convert, button.download { position:relative; background-color:var(--color-button, #0b78ce); color:var(--color-button-offset, #fff); border-color:transparent; font-weight:bold; }
+button:disabled { opacity:0.6; cursor:wait; }
+.file-button input { position:absolute; inset:0; opacity:0; cursor:pointer; width:100%; }
+button:focus-visible, select:focus-visible, input:focus-visible, .file-button:focus-within, video:focus-visible { outline:var(--focus-outline, 2px solid currentColor); outline-offset:var(--focus-offset, 2px); }
+.status { margin:0; padding:var(--padding, 0.5rem); border-radius:var(--corners, 3px); background-color:var(--color-info); color:var(--color-info-offset); }
+.status[data-theme=danger] { background-color:var(--color-danger); color:var(--color-danger-offset); }
+.about, .result { display:flex; flex-direction:column; gap:var(--padding, 0.5rem); }
+.summary { margin:0; font-weight:bold; }
+.metadata-box { padding:var(--padding, 0.5rem) calc(var(--padding, 0.5rem) * 1.5); border-radius:var(--corners, 3px); background-color:color-mix(in srgb, currentColor 6%, transparent); }
+.metadata-box p { margin:0.25em 0; }
+.found { font-weight:bold; }
+.metadata { margin:0.25em 0; padding-left:1.4em; }
+.settings { display:flex; flex-wrap:wrap; align-items:end; gap:var(--padding, 0.5rem) calc(var(--padding, 0.5rem) * 2); }
+label { display:flex; flex-direction:column; gap:0.2rem; font-size:0.95em; }
+label > span { font-weight:bold; }
+select, input[type=text] { font:inherit; color:inherit; background-color:color-mix(in srgb, currentColor 8%, transparent); border:1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius:var(--corners, 3px); padding:0.35em 0.5em; }
+select option { color:#000; background-color:#fff; }
+.plan { margin:0; }
+.progress { display:flex; flex-wrap:wrap; align-items:center; gap:var(--padding, 0.5rem); }
+progress { flex:1 1 16rem; height:1.2rem; }
+video { width:100%; max-height:28rem; background-color:#000; border-radius:var(--corners, 3px); }
+.result-text { margin:0; }
+.actions { display:flex; flex-wrap:wrap; align-items:end; gap:var(--padding, 0.5rem); }
+.name-box { flex:0 1 18rem; }
+</style>
+`
+    });
+}

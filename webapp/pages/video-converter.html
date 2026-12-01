@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+    <meta http-equiv="Pragma" content="no-cache">
+    <meta http-equiv="Expires" content="0">
+	<!-- Google tag (gtag.js) -->
+	<script async src="https://www.googletagmanager.com/gtag/js?id=G-TLS4HP4FL9"></script>
+	<script>
+		// Pages opened on this machine or another device on the home network load Web UI from the local MyFiCDN server and skip analytics.
+		window.webuiLocal = /^(localhost|127\.0\.0\.1|\[::1\]|10(\.\d+){3}|192\.168(\.\d+){2}|172\.(1[6-9]|2\d|3[01])(\.\d+){2}|[\w-]+\.local)$/.test(location.hostname);
+		if (!webuiLocal) {
+			window.dataLayer = window.dataLayer || [];
+			function gtag() { dataLayer.push(arguments); }
+			gtag('js', new Date());
+			gtag('config', 'G-TLS4HP4FL9');
+		}
+	</script>
+	<title>Video Converter: Resize, Convert, and Clean Videos</title>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta name="robots" content="index, follow">
+	<base href="/" />
+	<script type="text/javascript">
+		navigator.serviceWorker?.register('service-worker.min.js');
+	</script>
+
+	<link rel="dns-prefetch" href="https://cdn.myfi.ws" />
+	<link rel="dns-prefetch" href="https://api.myfi.ws" />
+	<link rel="preconnect" href="https://cdn.myfi.ws">
+	<link rel="preconnect" href="https://api.myfi.ws">
+	<link href="Logo.svg?v=5e1f16427e" rel="icon" type="image/svg+xml" sizes="any" />
+	<link rel="manifest" href="app.webmanifest?v=db2b4f60eb">
+
+	<script>
+		// Web UI loads from the local MyFiCDN server (MyFiCDN/PowerShell/RunLocal.ps1) when the site runs locally (through /webui-cdn/ on
+		// another device, which RunLocal.ps1 -Network passes on to it),
+		// so framework changes show before they are published, and from cdn.myfi.ws everywhere else.
+		window.webuiCdn = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) ? 'http://localhost:3180/' : webuiLocal ? '/webui-cdn/' : 'https://cdn.myfi.ws/';
+		document.write('<link href="' + webuiCdn + 'css/webui.min.css" rel="stylesheet" />');
+	</script>
+	<link href="css/app.min.css?v=96169467e0" rel="stylesheet" />
+	<script>document.write('<script src="' + webuiCdn + 'webui/loader.min.js"></' + 'script>');</script>
+
+	<!-- Prerendered pages from webapp_post_build prerender. Release builds copy them to the site root. -->
+
+	<!--Web Worker-->
+	<script type="module" src="main.js?v=9bde48ebde"></script>
+	<!--End Web Worker-->
+
+	<meta name="theme-color" content="#FF2E46" />
+	<meta name="author" content="Erik Gassler">
+	<meta name="description" content="Convert MP4, MOV, WebM, MKV, and MPEG-TS videos, change resolution, frame rate, or audio, extract audio, and strip location metadata, in your browser.">
+	<meta property="og:image" content="https://www.aptul.com/img/ap-tul-share.png">
+	<meta property="og:image:width" content="1200">
+	<meta property="og:image:height" content="630">
+	<meta property="og:image:alt" content="Ap Tul: Privacy-focused tools that run in your browser">
+	<meta property="og:title" content="Video Converter: Resize, Convert, and Clean Videos">
+	<meta property="og:url" content="https://www.aptul.com/video-converter">
+	<meta property="og:description" content="Convert MP4, MOV, WebM, MKV, and MPEG-TS videos, change resolution, frame rate, or audio, extract audio, and strip location metadata, in your browser.">
+	<link rel="canonical" href="https://www.aptul.com/video-converter" />
+	<link rel="modulepreload" href="https://cdn.myfi.ws/js/mdparse.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="/wc/ad-slot.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="/wc/related-tools.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="/wc/video-converter.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/alerts.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/app.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/app-config.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/card.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/cards.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/data.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/drawer.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/feedback.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/flex.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/icon.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/link.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/myfi-info.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/nav.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/newsletter.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/next-page.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/page-footer.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/page-segment.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/quote.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/stoic-dreams-logo.min.js" crossorigin="anonymous" />
+	<link rel="preload" as="script" href="https://cdn.myfi.ws/webui/stoic-social-links.min.js" crossorigin="anonymous" />
+	<meta name="webui-prerender" content="cdead0a998">
+</head>
+
+<body>
+	<webui-app-config src="appConfig.json"></webui-app-config>
+	<webui-app data-removeclass=".nav|open;.shared|open">
+		<div data-prerendered>
+<p>Change a video's resolution, audio, or file type, or just remove its metadata. Your video is converted in your browser and never uploaded. Every converted video has its unnecessary metadata removed, such as where it was filmed and the phone or camera used.</p>
+
+<h2>How It Works</h2>
+
+<ol>
+<li><strong>Choose a Video</strong>: Pick or drop an MP4, MOV, M4V, WebM, MKV, or MPEG-TS (.ts, .mts, .m2ts) file. The tool lists the metadata it found, such as GPS location, camera details, dates, chapters, and attached files.</li>
+<li><strong>Choose What to Change</strong>: Pick MP4, MOV, WebM, or MKV, or save the audio alone as M4A, WebM audio, or WAV. Choose a smaller resolution, a lower frame rate, mono or stereo audio, or no audio. Change nothing to remove only the metadata.</li>
+<li><strong>Convert</strong>: Removing metadata only takes a moment, because the video and audio are copied as they are. Changing the resolution or audio re-encodes that part, which takes longer for long videos.</li>
+<li><strong>Download</strong>: Check the result in the player, name the file, and download it.</li>
+</ol>
+
+<h3>Key Features</h3>
+
+<ul>
+<li><strong>Metadata Removed</strong>: Location, camera and phone make and model, software, creation dates, titles, comments, and data other apps add are removed from every video. The rotation and everything playback needs are kept.</li>
+<li><strong>No Quality Loss When Cleaning</strong>: When nothing else changes, the video and audio are copied exactly, so the picture and sound are untouched.</li>
+<li><strong>Only What Changes Is Re-encoded</strong>: Change the audio to mono, and the video is still copied untouched, and the other way around. Changing the format copies the video and audio too, whenever the new format can hold them.</li>
+<li><strong>Private</strong>: Your video is read and converted on your device, using your browser's own video tools. Nothing is uploaded, so even large or personal videos stay private.</li>
+<li><strong>Audio Only</strong>: Save just the soundtrack as M4A or WebM audio, copied without loss when it can be, or as uncompressed WAV.</li>
+<li><strong>Camcorder and Streaming Files</strong>: Reads MPEG-TS files from camcorders and recorders (.ts, .mts, .m2ts) and fragmented MP4s from streaming tools, and saves them as normal files that play and seek everywhere.</li>
+<li><strong>Large Files</strong>: Videos are read a part at a time, not loaded into memory whole.</li>
+</ul>
+
+<h2>Frequently Asked Questions</h2>
+
+<h3>Is my video uploaded?</h3>
+<p>No. The video is read and converted by your browser on your device, and the new file is made there too.</p>
+<h3>What metadata is removed?</h3>
+<p>Everything that isn't needed to play the video: GPS location, the make and model of the phone or camera, its software version, creation and change dates, titles, comments, keywords, and data that editing apps and cameras add, such as XMP. Tracks that only hold metadata, like location over time or timecode, are removed too. The rotation, the video and audio, and their timing are kept.</p>
+<h3>Does the converted video say anything about Ap Tul?</h3>
+<p>Yes. The file's encoder field says ApTul - aptul.com, and its comment says Edited with ApTul - aptul.com. They are the only metadata added.</p>
+<h3>Which video formats can I use?</h3>
+<p>MP4, MOV, and M4V videos from phones, cameras, and editing apps, WebM and MKV videos, including screen and browser recordings, and MPEG-TS files (.ts, .mts, .m2ts) with H.264 video and AAC or MP3 audio, such as those from camcorders. Older formats such as AVI, WMV, and FLV aren't supported, because browsers can't decode them. Changing the resolution or audio needs your browser to decode the video: current versions of Chrome, Edge, Firefox, and Safari handle H.264, VP9, and AV1. Removing metadata works without decoding, so it works for HEVC videos from iPhones too.</p>
+<h3>Why is my video re-encoded when I only changed the format?</h3>
+<p>Each format holds only some kinds of video and audio. WebM holds VP8, VP9, and AV1 video with Opus or Vorbis audio, so an H.264 video becomes VP9 and AAC audio becomes Opus. MP4 and MOV hold H.264, HEVC, and AV1 video with AAC or Opus audio, so a VP9 video becomes H.264. MKV holds all of these, so converting to MKV never re-encodes. The tool says what it will re-encode, and why, before you convert.</p>
+<h3>Why was my audio saved as Opus?</h3>
+<p>Some browsers, such as Chrome on Linux, can't encode AAC audio. When you change the audio in one of them, it is saved as Opus, which current players handle. On Windows or a Mac, Chrome and Edge save AAC, as does Safari. When you keep the original audio, it is copied as it is.</p>
+<h3>How do I get just the audio from a video?</h3>
+<p>Choose M4A, WebM audio, or WAV under Audio only. M4A copies AAC audio exactly, and WebM audio copies Opus. WAV is uncompressed, so it is much larger, but every audio app opens it.</p>
+<h3>What does lowering the frame rate do?</h3>
+<p>It keeps evenly spaced frames and drops the rest, so 60 fps becomes 30 by keeping every other frame. Motion looks less smooth, but the file is smaller. The video is re-encoded to do this.</p>
+<h3>Why is the converted video larger than the original?</h3>
+<p>Re-encoding at the same or a similar resolution can make a larger file than the original, especially from a phone, which compresses video very efficiently. Removing metadata only, or choosing a lower resolution, usually makes it smaller.</p>
+		</div>
+		<webui-drawer slot="left" class="nav elevation-20" docked="true" data-state="slot|docked" data-moveable data-dockable>
+			<webui-flex justify="center" slot="header">
+				<webui-stoic-dreams-logo title="Ap Tul Logo" text="ApTul"></webui-stoic-dreams-logo>
+			</webui-flex>
+			<webui-nav routes="/nav.json" data-subscribe="app-nav-routes:setNavRoutes"></webui-nav>
+		</webui-drawer>
+		<webui-drawer slot="right" class="shared elevation-20" data-stopclick data-moveable data-state="slot">
+		</webui-drawer>
+		<header slot="header">
+			<button aria-label="open navigation menu" data-toggleclass=".nav|open" class="elevation-10 pa-1 mx-1">
+				<webui-icon icon="hamburger"></webui-icon>
+			</button>
+			<h1 data-subscribe="page-title:innerHTML">Video Converter</h1>
+			<h2 data-subscribe="page-subtitle:innerHTML">Resize, Convert, and Clean Videos</h2>
+			<webui-flex grow></webui-flex>
+			<webui-feedback title="Provide us your feedback" data-post="https://api.myfi.ws/feedback/new" data-json-name="message">
+				<p>You can also come <a href="https://discord.gg/5X4YSDFdHD">chat with us on the Stoic Dreams discord server.</a></p>
+			</webui-feedback>
+			<webui-alerts title="View your notifications" data-title="My Alerts" data-toggleclass=".shared|open"></webui-alerts>
+			<webui-myfi-info sign-in-label="Sign In">
+				<template slot="panel-content">
+					<webui-alert show variant="info">Example Account Panel</webui-alert>
+				</template>
+			</webui-myfi-info>
+		</header>
+		<noscript>Javascript is required to view this site</noscript>
+		<webui-page-footer copyright="2015" company="Stoic Dreams">
+			<webui-next-page theme="tertiary" data-subscribe="page-next-page"></webui-next-page>
+			<webui-newsletter key="703a9b5e-0a14-4ed7-9618-ce96ca4e3e21"></webui-newsletter>
+			<webui-quote theme="success" cite="Erik Gassler">
+				If this tool saved you time today, please consider supporting the project via [GitHub Sponsors](https://github.com/sponsors/StoicDreams). Every contribution helps me build more utilities for the community.
+			</webui-quote>
+			<webui-flex class="my-3" justify="center" wrap>
+				<webui-link href="/about" icon="circle_exclamation|backing|bordered">About Ap Tul</webui-link>
+				<webui-link href="/contact" icon="messages|fill|shade:tri">Contact Stoic Dreams</webui-link>
+				<webui-link href="/privacy" icon="shield_exclamation|backing|bordered">Privacy</webui-link>
+				<webui-link href="/terms" icon="handshake|fill|shade:tri">Terms & Conditions</webui-link>
+			</webui-flex>
+			<webui-stoic-social-links class="mb-2"></webui-stoic-social-links>
+		</webui-page-footer>
+	</webui-app>
+</body>
+
+</html>

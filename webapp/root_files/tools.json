@@ -11,6 +11,11 @@
             "icon": "pdf"
         },
         {
+            "id": "video",
+            "name": "Video Tools",
+            "icon": "video"
+        },
+        {
             "id": "developer",
             "name": "Developer Tools",
             "icon": "code"
@@ -32,6 +37,13 @@
         }
     ],
     "tools": [
+        {
+            "url": "/video-converter",
+            "name": "Video Converter",
+            "description": "Convert MP4, MOV, WebM, MKV, and MPEG-TS, change resolution, frame rate, or audio, extract audio, and remove metadata.",
+            "category": "video",
+            "icon": "film"
+        },
         {
             "url": "/image-converter",
             "name": "Image Converter & Resizer",

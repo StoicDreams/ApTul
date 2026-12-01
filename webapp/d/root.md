@@ -26,6 +26,10 @@
 - [Split PDF](/split-pdf): Take pages out of a PDF, or split it into several files, without uploading it.
 - [Image to PDF](/image-to-pdf): Turn JPG, PNG, and WebP images into a PDF, one image per page, on A4, Letter, or image-sized pages.
 
+### Video Tools
+
+- [Video Converter](/video-converter): Convert MP4, MOV, WebM, MKV, and MPEG-TS, change resolution, frame rate, or audio, extract audio, and remove metadata.
+
 ### Developer Tools
 
 - [JWT Decoder](/jwt-parser): Decode JSON Web Tokens to read the header, payload, and expiry, without sending them anywhere.

@@ -6,6 +6,7 @@ mod pdf;
 mod prelude;
 mod qr;
 mod trace;
+mod video;
 mod yaml;
 
 /* Define web-worker processes here */

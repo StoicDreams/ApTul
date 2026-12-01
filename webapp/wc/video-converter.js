@@ -696,6 +696,11 @@
             encoder.configure(config);
             const decoder = new VideoDecoder({
                 output: frame => {
+                    // Once the encoder has failed it is closed, so frames still coming from the decoder are dropped.
+                    if (failure) {
+                        frame.close();
+                        return;
+                    }
                     done++;
                     // A lower frame rate keeps one frame each interval, evenly spaced, and drops the rest.
                     if (interval) {
@@ -719,18 +724,22 @@
             });
             decoder.configure(decoderConfig);
             await eachFrame(track.blob || source.file, frames, async (i, data) => {
-                if (failure) throw failure;
+                if (failure) return;
                 await room(decoder, 'decodeQueueSize');
                 await room(encoder, 'encodeQueueSize');
                 const at = i * FIELDS;
                 decoder.decode(new EncodedVideoChunk({ type: frames[at + 5] ? 'key' : 'delta', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
             }, () => t._cancelled || !!failure);
             if (!t._cancelled && !failure) {
-                await decoder.flush();
-                await encoder.flush();
+                try {
+                    await decoder.flush();
+                    await encoder.flush();
+                } catch (ex) {
+                    failure = failure || ex;
+                }
             }
-            decoder.close();
-            encoder.close();
+            if (decoder.state !== 'closed') decoder.close();
+            if (encoder.state !== 'closed') encoder.close();
             if (failure) throw `The video could not be converted: ${failure.message || failure}`;
             if (t._cancelled) throw 'Cancelled.';
             const ratio = (track.width && track.codedWidth) ? track.width / track.codedWidth : 1;
@@ -780,6 +789,10 @@
             encoder.configure(config);
             const decoder = new AudioDecoder({
                 output: data => {
+                    if (failure) {
+                        data.close();
+                        return;
+                    }
                     // Leave out audio before time zero, such as AAC's priming samples, which the original's edit
                     // list hid. Kept, it would start the new audio early.
                     const skip = data.timestamp < 0 ? Math.min(data.numberOfFrames, Math.round(-data.timestamp * data.sampleRate / 1e6)) : 0;
@@ -805,7 +818,7 @@
             decoder.configure(decoderConfig);
             let done = 0;
             await eachFrame(track.blob || source.file, frames, async (i, data) => {
-                if (failure) throw failure;
+                if (failure) return;
                 await room(decoder, 'decodeQueueSize');
                 await room(encoder, 'encodeQueueSize');
                 const at = i * FIELDS;
@@ -813,11 +826,15 @@
                 if (++done % 50 === 0) t._progressTo(done, count, `Audio: ${Math.round(done / count * 100)}%`);
             }, () => t._cancelled || !!failure);
             if (!t._cancelled && !failure) {
-                await decoder.flush();
-                await encoder.flush();
+                try {
+                    await decoder.flush();
+                    await encoder.flush();
+                } catch (ex) {
+                    failure = failure || ex;
+                }
             }
-            decoder.close();
-            encoder.close();
+            if (decoder.state !== 'closed') decoder.close();
+            if (encoder.state !== 'closed') encoder.close();
             if (failure) throw `The audio could not be converted: ${failure.message || failure}`;
             if (t._cancelled) throw 'Cancelled.';
             const opus = config.codec === 'opus';
@@ -1007,14 +1024,14 @@
             decoder.configure(decoderConfig);
             let done = 0;
             await eachFrame(track.blob || source.file, frames, async (i, data) => {
-                if (failure) throw failure;
+                if (failure) return;
                 await room(decoder, 'decodeQueueSize');
                 const at = i * FIELDS;
                 decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
                 if (++done % 50 === 0) t._progressTo(done, count, `Audio: ${Math.round(done / count * 100)}%`);
             }, () => t._cancelled || !!failure);
-            if (!t._cancelled && !failure) await decoder.flush();
-            decoder.close();
+            if (!t._cancelled && !failure) await decoder.flush().catch(ex => { failure = failure || ex; });
+            if (decoder.state !== 'closed') decoder.close();
             if (failure) throw `The audio could not be decoded: ${failure.message || failure}`;
             if (t._cancelled) throw 'Cancelled.';
             const data = store.finish();

@@ -18,6 +18,9 @@ async function choose(page, name) {
 
 async function convert(page) {
     await tool(page).locator('button.convert').click();
+    // Done or failed, then fail with the converter's own message rather than only "result hidden".
+    await expect(tool(page).locator('.result:not([hidden]), .status[data-theme=danger]:not([hidden])').first()).toBeVisible();
+    await expect(tool(page).locator('.status'), 'the converter reported an error').toHaveText('');
     await expect(tool(page).locator('.result')).toBeVisible();
 }
 
@@ -82,7 +85,7 @@ const firstFrameSize = page => tool(page).evaluate(async (el, read) => {
         if (video.description.length) config.description = new Uint8Array(video.description);
         decoder.configure(config);
         decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, data: bytes.subarray(samples[0], samples[0] + samples[1]) }));
-        decoder.flush().catch(reject);
+        decoder.flush().then(() => reject(new Error('The decoder gave no frame.')), reject);
     });
 }, READ.toString());
 
@@ -304,6 +307,35 @@ test('explains a damaged WebM file', async ({ page }) => {
     await tool(page).locator('input[type=file]').setInputFiles({ name: 'broken.webm', mimeType: 'video/webm', buffer: damaged });
     await expect(tool(page).locator('.status')).toContainText('The video file is damaged');
     await expect(tool(page).locator('.about')).toBeHidden();
+});
+
+test('an encoder that fails ends the conversion with its error, and nothing more is sent to it', async ({ page }) => {
+    // A stand-in encoder that fails after its first frame, the way WebCodecs fails: it closes, then calls its error
+    // callback. Frames the decoder still gives must not be sent to the closed encoder, which would throw.
+    await page.evaluate(() => {
+        const Real = window.VideoEncoder;
+        window.VideoEncoder = class extends Real {
+            constructor(init) {
+                super(init);
+                this._fail = init.error;
+                this._encoded = 0;
+            }
+            encode(frame, options) {
+                super.encode(frame, options);
+                if (this._encoded++) return;
+                queueMicrotask(() => {
+                    this.close();
+                    this._fail(new DOMException('Test encoder failure', 'EncodingError'));
+                });
+            }
+        };
+    });
+    await choose(page, 'sample.mp4');
+    await tool(page).locator('select.resolution').selectOption('144');
+    await tool(page).locator('button.convert').click();
+    await expect(tool(page).locator('.status')).toHaveText('The video could not be converted: Test encoder failure');
+    await expect(tool(page).locator('button.convert')).toBeEnabled();
+    await expect(tool(page).locator('.result')).toBeHidden();
 });
 
 test('a lower frame rate keeps evenly spaced frames', async ({ page }) => {

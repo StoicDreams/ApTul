@@ -28,7 +28,7 @@
 
 ### Video Tools
 
-- [Video Converter](/video-converter): Convert MP4, MOV, WebM, MKV, and MPEG-TS, change resolution, frame rate, or audio, extract audio, and remove metadata.
+- [Video Converter](/video-converter): Convert MP4, MOV, WebM, MKV, and MPEG-TS, upscale to 4K, double or lower the frame rate, change the audio, extract audio, and remove metadata.
 
 ### Developer Tools
 

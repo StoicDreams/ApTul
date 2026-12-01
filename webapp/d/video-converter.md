@@ -1,7 +1,7 @@
-<webui-data data-page-title="Video Converter" data-page-subtitle="Resize, Convert, and Clean Videos" data-page-description="Convert MP4, MOV, WebM, MKV, and MPEG-TS videos, change resolution, frame rate, or audio, extract audio, and strip location metadata, in your browser."></webui-data>
+<webui-data data-page-title="Video Converter" data-page-subtitle="Resize, Convert, and Clean Videos" data-page-description="Convert MP4, MOV, WebM, MKV, and MPEG-TS videos, upscale to 4K, double the frame rate, extract audio, and strip location metadata, in your browser."></webui-data>
 
 <webui-quote theme="title">
-Change a video's resolution, audio, or file type, or just remove its metadata. Your video is converted in your browser and never uploaded. Every converted video has its unnecessary metadata removed, such as where it was filmed and the phone or camera used.
+Change a video's resolution, frame rate, audio, or file type, upscale it to 1440p or 4K, or just remove its metadata. Your video is converted in your browser and never uploaded. Every converted video has its unnecessary metadata removed, such as where it was filmed and the phone or camera used.
 </webui-quote>
 
 <app-video-converter></app-video-converter>
@@ -10,7 +10,7 @@ Change a video's resolution, audio, or file type, or just remove its metadata. Y
 
 <webui-page-segment elevation="10">
 1. **Choose a Video**: Pick or drop an MP4, MOV, M4V, WebM, MKV, or MPEG-TS (.ts, .mts, .m2ts) file. The tool lists the metadata it found, such as GPS location, camera details, dates, chapters, and attached files.
-1. **Choose What to Change**: Pick MP4, MOV, WebM, or MKV, or save the audio alone as M4A, WebM audio, or WAV. Choose a smaller resolution, a lower frame rate, mono or stereo audio, or no audio. Change nothing to remove only the metadata.
+1. **Choose What to Change**: Pick MP4, MOV, WebM, or MKV, or save the audio alone as M4A, WebM audio, or WAV. Choose a smaller resolution or upscale to 1440p or 4K, lower or double the frame rate, and choose mono or stereo audio, or no audio. Change nothing to remove only the metadata.
 1. **Convert**: Removing metadata only takes a moment, because the video and audio are copied as they are. Changing the resolution or audio re-encodes that part, which takes longer for long videos.
 1. **Download**: Check the result in the player, name the file, and download it.
 </webui-page-segment>
@@ -22,6 +22,8 @@ Change a video's resolution, audio, or file type, or just remove its metadata. Y
 - **No Quality Loss When Cleaning**: When nothing else changes, the video and audio are copied exactly, so the picture and sound are untouched.
 - **Only What Changes Is Re-encoded**: Change the audio to mono, and the video is still copied untouched, and the other way around. Changing the format copies the video and audio too, whenever the new format can hold them.
 - **Private**: Your video is read and converted on your device, using your browser's own video tools. Nothing is uploaded, so even large or personal videos stay private.
+- **Upscale to 1440p or 4K**: Videos are enlarged with sharp resampling on your device's graphics chip, keeping edges crisp without halos.
+- **Double the Frame Rate**: Turn 30 fps into 60 fps, or 24 into 48, with new frames made by motion interpolation, so motion looks smoother.
 - **Audio Only**: Save just the soundtrack as M4A or WebM audio, copied without loss when it can be, or as uncompressed WAV.
 - **Camcorder and Streaming Files**: Reads MPEG-TS files from camcorders and recorders (.ts, .mts, .m2ts) and fragmented MP4s from streaming tools, and saves them as normal files that play and seek everywhere.
 - **Large Files**: Videos are read a part at a time, not loaded into memory whole.
@@ -49,6 +51,14 @@ Yes. The file's encoder field says ApTul - aptul.com, and its comment says Edite
 
 MP4, MOV, and M4V videos from phones, cameras, and editing apps, WebM and MKV videos, including screen and browser recordings, and MPEG-TS files (.ts, .mts, .m2ts) with H.264 video and AAC or MP3 audio, such as those from camcorders. Older formats such as AVI, WMV, and FLV aren't supported, because browsers can't decode them. Changing the resolution or audio needs your browser to decode the video: current versions of Chrome, Edge, Firefox, and Safari handle H.264, VP9, and AV1. Removing metadata works without decoding, so it works for HEVC videos from iPhones too.
 
+### How does upscaling work?
+
+The tool enlarges each frame with Lanczos resampling, which keeps edges sharper than ordinary scaling, then sharpens it, but never past the brightest or darkest pixel nearby, so no halos appear around edges. It runs on your device's graphics chip, so it is quick. It can't add detail the original never recorded: a blurry 480p video becomes a cleaner, larger blurry video, not a true 4K one.
+
+### How does doubling the frame rate work?
+
+For each pair of frames, the tool works out how each part of the picture moved, then draws a new frame with everything halfway along, a method called motion interpolation. Moving things stay solid rather than showing two faded copies, and a cut to a new scene repeats the last frame rather than mixing the two. Fast or chaotic motion, such as spray, confetti, or things passing in front of each other, can show small warped spots. Only frame rates of 60 fps or less can be doubled.
+
 ### Why is my video re-encoded when I only changed the format?
 
 Each format holds only some kinds of video and audio. WebM holds VP8, VP9, and AV1 video with Opus or Vorbis audio, so an H.264 video becomes VP9 and AAC audio becomes Opus. MP4 and MOV hold H.264, HEVC, and AV1 video with AAC or Opus audio, so a VP9 video becomes H.264. MKV holds all of these, so converting to MKV never re-encodes. The tool says what it will re-encode, and why, before you convert.
@@ -67,7 +77,7 @@ It keeps evenly spaced frames and drops the rest, so 60 fps becomes 30 by keepin
 
 ### Why is the converted video larger than the original?
 
-Re-encoding at the same or a similar resolution can make a larger file than the original, especially from a phone, which compresses video very efficiently. Removing metadata only, or choosing a lower resolution, usually makes it smaller.
+Re-encoding at the same or a similar resolution can make a larger file than the original, especially from a phone, which compresses video very efficiently. Upscaling and doubling the frame rate make much larger files, since there are more pixels and more frames to store. Removing metadata only, or choosing a lower resolution, usually makes it smaller.
 
 </webui-page-segment>
 

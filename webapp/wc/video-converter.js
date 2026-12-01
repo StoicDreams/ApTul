@@ -59,6 +59,395 @@
         }
     }
 
+    /**
+     * Frames scaled, sharpened, and made in between on the GPU with WebGL2.
+     *
+     * Scaling is Lanczos-3 in two passes. Upscaled pixels are kept within their nearest source pixels, so edges don't
+     * ring, then sharpened, but never past the brightest and darkest pixel around them, so no halos appear.
+     *
+     * In-between frames come from motion found in 8 × 8 blocks, coarse to fine over a pyramid of half-size pictures.
+     * Each block of the new frame looks the same distance back into the earlier frame and forward into the later one,
+     * so every pixel gets a match, with no holes or overlaps. Each pixel then mixes the four nearest block motions,
+     * and standing still, weighted by how well each matches around that pixel, which keeps the edges of moving
+     * things clean. At a scene change the earlier frame is repeated rather than mixing two scenes.
+     */
+    class FrameGpu {
+        constructor(srcWidth, srcHeight, outWidth, outHeight, interpolate) {
+            const canvas = new OffscreenCanvas(outWidth, outHeight);
+            const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: true });
+            if (!gl || !gl.getExtension('EXT_color_buffer_float')) throw new Error('WebGL2 is not available');
+            const max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+            if (Math.max(srcWidth, srcHeight, outWidth, outHeight) > max) throw new Error(`this device's graphics can't hold pictures over ${max} pixels wide`);
+            Object.assign(this, { canvas, gl, srcWidth, srcHeight, outWidth, outHeight, interpolate, programs: {} });
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+            const rgba = (w, h, filter) => this._target(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, filter);
+            // Decoded frames upload at whatever size they are, then are drawn to the size the rest works in.
+            this.staging = rgba(1, 1, gl.LINEAR);
+            this.frames = [rgba(srcWidth, srcHeight, gl.LINEAR), rgba(srcWidth, srcHeight, gl.LINEAR)];
+            this.scaled = outWidth !== srcWidth || outHeight !== srcHeight;
+            this.sharpen = outWidth * outHeight > srcWidth * srcHeight;
+            if (this.scaled) {
+                this.across = rgba(outWidth, srcHeight, gl.NEAREST);
+                if (this.sharpen) this.upscaled = rgba(outWidth, outHeight, gl.NEAREST);
+            }
+            if (interpolate) {
+                this.levels = [];
+                let w = srcWidth, h = srcHeight;
+                while (true) {
+                    const bw = Math.ceil(w / 8), bh = Math.ceil(h / 8);
+                    this.levels.push({
+                        w, h, bw, bh,
+                        luma: [this._target(w, h, gl.R8, gl.RED, gl.UNSIGNED_BYTE, gl.LINEAR), this._target(w, h, gl.R8, gl.RED, gl.UNSIGNED_BYTE, gl.LINEAR)],
+                        motion: this._target(bw, bh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST),
+                    });
+                    if (this.levels.length >= 5 || Math.min(w, h) < 64) break;
+                    w = Math.ceil(w / 2);
+                    h = Math.ceil(h / 2);
+                }
+                const top = this.levels[0];
+                this.smooth = this._target(top.bw, top.bh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST);
+                this.scene = this._target(1, 1, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST);
+                this.middleFrame = rgba(srcWidth, srcHeight, gl.LINEAR);
+            }
+            this.current = 0;
+            this.count = 0;
+        }
+        _target(w, h, internal, format, type, filter) {
+            const gl = this.gl;
+            const texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, null);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            const framebuffer = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+            return { texture, framebuffer, w, h };
+        }
+        _program(name) {
+            const gl = this.gl;
+            if (this.programs[name]) return this.programs[name];
+            const compile = (type, source) => {
+                const shader = gl.createShader(type);
+                gl.shaderSource(shader, source);
+                gl.compileShader(shader);
+                if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) || `the ${name} shader did not compile`);
+                return shader;
+            };
+            const program = gl.createProgram();
+            gl.attachShader(program, compile(gl.VERTEX_SHADER, SHADERS.vertex));
+            gl.attachShader(program, compile(gl.FRAGMENT_SHADER, SHADERS.common + SHADERS[name]));
+            gl.linkProgram(program);
+            if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || `the ${name} shader did not link`);
+            const locations = {};
+            this.programs[name] = { program, at: key => key in locations ? locations[key] : (locations[key] = gl.getUniformLocation(program, key)) };
+            return this.programs[name];
+        }
+        /** Run one shader over a target (or the canvas, upright), with textures and uniforms by name. */
+        _draw(name, target, textures, uniforms = {}) {
+            const gl = this.gl;
+            const { program, at } = this._program(name);
+            gl.useProgram(program);
+            const w = target ? target.w : this.outWidth, h = target ? target.h : this.outHeight;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.framebuffer : null);
+            gl.viewport(0, 0, w, h);
+            gl.uniform2f(at('outSize'), w, h);
+            gl.uniform1i(at('flip'), target ? 0 : 1);
+            Object.entries(textures).forEach(([key, value], unit) => {
+                gl.activeTexture(gl.TEXTURE0 + unit);
+                gl.bindTexture(gl.TEXTURE_2D, value.texture);
+                gl.uniform1i(at(key), unit);
+                const size = at(`${key}Size`);
+                if (size) gl.uniform2f(size, value.w, value.h);
+            });
+            for (const [key, value] of Object.entries(uniforms)) {
+                const values = Array.isArray(value) ? value : [value];
+                if (key.startsWith('i')) gl[`uniform${values.length}i`](at(key), ...values);
+                else gl[`uniform${values.length}f`](at(key), ...values);
+            }
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+        /** Take the next decoded frame. */
+        push(frame) {
+            const gl = this.gl;
+            this.current = 1 - this.current;
+            this.count++;
+            const target = this.frames[this.current];
+            gl.bindTexture(gl.TEXTURE_2D, this.staging.texture);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+            this._draw('copy', target, { src: this.staging });
+            if (!this.interpolate) return;
+            const levels = this.levels;
+            this._draw('luma', levels[0].luma[this.current], { src: target });
+            for (let i = 1; i < levels.length; i++) this._draw('half', levels[i].luma[this.current], { src: levels[i - 1].luma[this.current] });
+        }
+        /** The latest frame, scaled, on the canvas. */
+        latest() {
+            this._output(this.frames[this.current]);
+            return this.canvas;
+        }
+        /** The frame halfway between the last two, scaled, on the canvas. */
+        middle() {
+            const later = this.current, earlier = 1 - later;
+            const levels = this.levels;
+            for (let i = levels.length - 1; i >= 0; i--) {
+                const level = levels[i], top = i === levels.length - 1;
+                this._draw('motion', level.motion,
+                    top ? { a: level.luma[earlier], b: level.luma[later] } : { a: level.luma[earlier], b: level.luma[later], parent: levels[i + 1].motion },
+                    { iRadius: top ? 6 : 2, iParent: top ? 0 : 1 });
+            }
+            this._draw('median', this.smooth, { motion: levels[0].motion });
+            this._draw('scene', this.scene, { motion: levels[levels.length - 1].motion });
+            this._draw('compose', this.middleFrame, { a: this.frames[earlier], b: this.frames[later], motion: this.smooth, scene: this.scene });
+            this._output(this.middleFrame);
+            return this.canvas;
+        }
+        _output(source) {
+            if (!this.scaled) {
+                this._draw('copy', null, { src: source });
+                return;
+            }
+            this._draw('lanczos', this.across, { src: source }, { direction: [1, 0] });
+            this._draw('lanczos', this.sharpen ? this.upscaled : null, { src: this.across }, { direction: [0, 1] });
+            if (this.sharpen) this._draw('sharpen', null, { src: this.upscaled }, { amount: 0.5 });
+        }
+        close() {
+            const lose = this.gl.getExtension('WEBGL_lose_context');
+            if (lose) lose.loseContext();
+        }
+    }
+
+    const SHADERS = {
+        // One triangle that covers the target.
+        vertex: `#version 300 es
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`,
+        // Targets are stored top row first, as frames upload. Only the canvas is drawn flipped, so it shows upright.
+        common: `#version 300 es
+precision highp float;
+precision highp int;
+out vec4 color;
+uniform vec2 outSize;
+uniform bool flip;
+vec2 here() {
+    vec2 p = gl_FragCoord.xy;
+    if (flip) p.y = outSize.y - p.y;
+    return p;
+}
+float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+`,
+        copy: `
+uniform sampler2D src;
+void main() { color = vec4(texture(src, here() / outSize).rgb, 1.0); }`,
+        luma: `
+uniform sampler2D src;
+void main() { color = vec4(luma(texture(src, here() / outSize).rgb)); }`,
+        // Sampling at the corner where four pixels meet averages them.
+        half: `
+uniform sampler2D src;
+uniform vec2 srcSize;
+void main() { color = vec4(texture(src, 2.0 * here() / srcSize).r); }`,
+        lanczos: `
+uniform sampler2D src;
+uniform vec2 srcSize;
+uniform vec2 direction;
+float lanczos(float x) {
+    x = abs(x);
+    if (x < 1e-5) return 1.0;
+    if (x >= 3.0) return 0.0;
+    float px = 3.14159265 * x;
+    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
+}
+void main() {
+    vec2 p = here() * srcSize / outSize;
+    vec2 across = vec2(1.0) - direction;
+    float scale = dot(outSize / srcSize, direction);
+    float stretch = min(scale, 1.0);
+    float centre = dot(p, direction);
+    int line = int(floor(dot(p, across)));
+    int last = int(dot(srcSize, direction)) - 1;
+    int lastLine = int(dot(srcSize, across)) - 1;
+    float reach = 3.0 / stretch;
+    int first = int(floor(centre - reach));
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int k = 0; k < 64; k++) {
+        int i = first + k;
+        if (float(i) > centre + reach) break;
+        float w = lanczos((float(i) + 0.5 - centre) * stretch);
+        int at = clamp(i, 0, last);
+        ivec2 xy = direction.x > 0.5 ? ivec2(at, clamp(line, 0, lastLine)) : ivec2(clamp(line, 0, lastLine), at);
+        sum += w * texelFetch(src, xy, 0).rgb;
+        total += w;
+    }
+    vec3 c = sum / total;
+    if (scale > 1.0) {
+        // Upscaling stays within the two nearest source pixels, so edges don't ring.
+        int near = int(floor(centre - 0.5));
+        ivec2 a = direction.x > 0.5 ? ivec2(clamp(near, 0, last), clamp(line, 0, lastLine)) : ivec2(clamp(line, 0, lastLine), clamp(near, 0, last));
+        ivec2 b = direction.x > 0.5 ? ivec2(clamp(near + 1, 0, last), clamp(line, 0, lastLine)) : ivec2(clamp(line, 0, lastLine), clamp(near + 1, 0, last));
+        vec3 ca = texelFetch(src, a, 0).rgb, cb = texelFetch(src, b, 0).rgb;
+        c = clamp(c, min(ca, cb), max(ca, cb));
+    }
+    color = vec4(c, 1.0);
+}`,
+        sharpen: `
+uniform sampler2D src;
+uniform float amount;
+void main() {
+    ivec2 q = ivec2(here());
+    ivec2 last = ivec2(outSize) - 1;
+    vec3 c = texelFetch(src, q, 0).rgb;
+    vec3 low = c, high = c, around = vec3(0.0);
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            if (x == 0 && y == 0) continue;
+            vec3 n = texelFetch(src, clamp(q + ivec2(x, y), ivec2(0), last), 0).rgb;
+            low = min(low, n);
+            high = max(high, n);
+            around += (x == 0 || y == 0) ? n * 2.0 : n;
+        }
+    }
+    vec3 blur = around / 12.0;
+    color = vec4(clamp(c + amount * (c - blur), low, high), 1.0);
+}`,
+        // One 8 × 8 block per fragment. The motion v runs from the earlier frame to the later one; the block, in the
+        // new frame, is matched at half of it back in the earlier frame and half of it forward in the later one.
+        motion: `
+uniform sampler2D a;
+uniform sampler2D b;
+uniform vec2 aSize;
+uniform sampler2D parent;
+uniform vec2 parentSize;
+uniform int iRadius;
+uniform int iParent;
+float sad(vec2 origin, vec2 v) {
+    float s = 0.0;
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            vec2 p = origin + vec2(float(x), float(y)) + 0.5;
+            s += abs(texture(a, (p - 0.5 * v) / aSize).r - texture(b, (p + 0.5 * v) / aSize).r);
+        }
+    }
+    return s / 64.0;
+}
+vec2 parentAt(ivec2 block) {
+    return 2.0 * texelFetch(parent, clamp(block, ivec2(0), ivec2(parentSize) - 1), 0).xy;
+}
+void main() {
+    ivec2 block = ivec2(gl_FragCoord.xy);
+    vec2 origin = vec2(block * 8);
+    vec2 guess = vec2(0.0);
+    float best = 1e9;
+    vec2 bestV = vec2(0.0);
+    // Standing still, and the motion found for this block and its neighbours one level coarser.
+    vec2 candidates[6];
+    int count = 1;
+    candidates[0] = vec2(0.0);
+    if (iParent == 1) {
+        ivec2 up = block / 2;
+        guess = parentAt(up);
+        candidates[1] = guess;
+        candidates[2] = parentAt(up + ivec2(1, 0));
+        candidates[3] = parentAt(up - ivec2(1, 0));
+        candidates[4] = parentAt(up + ivec2(0, 1));
+        candidates[5] = parentAt(up - ivec2(0, 1));
+        count = 6;
+    }
+    for (int i = 0; i < 6; i++) {
+        if (i >= count) break;
+        vec2 v = candidates[i];
+        float cost = sad(origin, v) + 0.002 * (abs(v.x - guess.x) + abs(v.y - guess.y));
+        if (cost < best) { best = cost; bestV = v; }
+    }
+    vec2 start = bestV;
+    for (int y = -iRadius; y <= iRadius; y++) {
+        for (int x = -iRadius; x <= iRadius; x++) {
+            vec2 v = start + vec2(float(x), float(y));
+            float cost = sad(origin, v) + 0.002 * (abs(v.x - guess.x) + abs(v.y - guess.y)) + 0.001 * (abs(v.x) + abs(v.y));
+            if (cost < best) { best = cost; bestV = v; }
+        }
+    }
+    color = vec4(bestV, sad(origin, bestV), 1.0);
+}`,
+        // The motion of each block that sits closest to all its neighbours', so a stray match doesn't stand out.
+        median: `
+uniform sampler2D motion;
+uniform vec2 motionSize;
+void main() {
+    ivec2 block = ivec2(gl_FragCoord.xy);
+    ivec2 last = ivec2(motionSize) - 1;
+    vec2 v[9];
+    int n = 0;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) v[n++] = texelFetch(motion, clamp(block + ivec2(x, y), ivec2(0), last), 0).xy;
+    float best = 1e9;
+    vec2 chosen = v[4];
+    for (int i = 0; i < 9; i++) {
+        float d = 0.0;
+        for (int j = 0; j < 9; j++) d += abs(v[i].x - v[j].x) + abs(v[i].y - v[j].y);
+        if (d < best) { best = d; chosen = v[i]; }
+    }
+    color = vec4(chosen, texelFetch(motion, block, 0).z, 1.0);
+}`,
+        // How well the coarsest blocks matched, on average: a new scene matches badly everywhere.
+        scene: `
+uniform sampler2D motion;
+uniform vec2 motionSize;
+void main() {
+    ivec2 size = ivec2(motionSize);
+    float sum = 0.0;
+    for (int y = 0; y < size.y; y++) for (int x = 0; x < size.x; x++) sum += texelFetch(motion, ivec2(x, y), 0).z;
+    color = vec4(sum / float(size.x * size.y));
+}`,
+        compose: `
+uniform sampler2D a;
+uniform sampler2D b;
+uniform vec2 aSize;
+uniform sampler2D motion;
+uniform vec2 motionSize;
+uniform sampler2D scene;
+float mismatch(vec2 p, vec2 v) {
+    float e = 0.0;
+    for (int i = 0; i < 5; i++) {
+        vec2 o = i == 0 ? vec2(0.0) : i == 1 ? vec2(1.0, 0.0) : i == 2 ? vec2(-1.0, 0.0) : i == 3 ? vec2(0.0, 1.0) : vec2(0.0, -1.0);
+        e += abs(luma(texture(a, (p + o - 0.5 * v) / aSize).rgb) - luma(texture(b, (p + o + 0.5 * v) / aSize).rgb));
+    }
+    return e / 5.0;
+}
+void main() {
+    vec2 p = gl_FragCoord.xy;
+    if (texelFetch(scene, ivec2(0), 0).r > 0.1) {
+        color = vec4(texture(a, p / aSize).rgb, 1.0);
+        return;
+    }
+    vec2 g = p / 8.0 - 0.5;
+    ivec2 corner = ivec2(floor(g));
+    vec2 f = g - floor(g);
+    ivec2 last = ivec2(motionSize) - 1;
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 5; i++) {
+        vec2 v = vec2(0.0);
+        float near = 0.25;
+        if (i < 4) {
+            ivec2 side = ivec2(i & 1, i >> 1);
+            v = texelFetch(motion, clamp(corner + side, ivec2(0), last), 0).xy;
+            near = (side.x == 1 ? f.x : 1.0 - f.x) * (side.y == 1 ? f.y : 1.0 - f.y) + 0.05;
+        }
+        float e = mismatch(p, v);
+        float w = near / (e * e + 1e-4);
+        sum += w * 0.5 * (texture(a, (p - 0.5 * v) / aSize).rgb + texture(b, (p + 0.5 * v) / aSize).rgb);
+        total += w;
+    }
+    color = vec4(sum / total, 1.0);
+}`,
+    };
+
     const FORMATS = {
         mp4: { label: 'MP4', ext: 'mp4', mime: 'video/mp4' },
         mov: { label: 'MOV', ext: 'mov', mime: 'video/quicktime' },
@@ -79,10 +468,20 @@
         wav: { video: [], audio: [] },
     };
     const FRAME_RATES = [60, 50, 30, 25, 24, 20, 15, 12, 10];
+    /** Sizes a video can be upscaled to, by its short side. */
+    const UPSCALE_HEIGHTS = [2160, 1440];
+    const heightName = height => height === 2160 ? '4K, 2160p' : `${height}p`;
     const CODEC_NAMES = { avc1: 'H.264', avc3: 'H.264', hvc1: 'HEVC', hev1: 'HEVC', av01: 'AV1', vp8: 'VP8', vp09: 'VP9', mp4a: 'AAC', opus: 'Opus', vorbis: 'Vorbis', flac: 'FLAC', mp3: 'MP3' };
 
     const family = codec => `${codec || ''}`.split('.')[0];
     const codecName = codec => CODEC_NAMES[family(codec)] || codec || 'an unknown codec';
+    /**
+     * Why the browser gives no video or audio codecs. Browsers only give them to secure pages, so a page opened over
+     * plain http, such as on a network address, has none even in a browser that has them.
+     */
+    const noCodecs = what => window.isSecureContext
+        ? `This browser can't ${what}. Try a current version of Chrome, Edge, Firefox, or Safari.`
+        : `Browsers only ${what === 'decode audio' ? 'decode audio' : 're-encode video and audio'} on secure pages, and this page was opened over plain http. Open it at an https address to convert it.`;
     const formatBytes = n => n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
     const formatTime = s => {
         s = Math.max(0, Math.round(s || 0));
@@ -164,16 +563,31 @@
         }
     }
 
+    /** H.264 levels: level_idc, most macroblocks a second, and most macroblocks a picture. */
+    const AVC_LEVELS = [[31, 108000, 3600], [32, 216000, 5120], [40, 245760, 8192], [42, 522240, 8704], [50, 589824, 22080], [51, 983040, 36864], [52, 2073600, 36864], [60, 4177920, 139264], [61, 8355840, 139264], [62, 16711680, 139264]];
+    /** VP9 levels: level, most luma samples a second, and most luma samples a picture. */
+    const VP9_LEVELS = [[10, 829440, 36864], [11, 2764800, 73728], [20, 4608000, 122880], [21, 9216000, 245760], [30, 20736000, 552960], [31, 36864000, 983040], [40, 83558400, 2228224], [41, 160432128, 2228224], [50, 311951360, 8912896], [51, 588251136, 8912896], [52, 1176502272, 8912896], [61, 2353004544, 35651584], [62, 4706009088, 35651584]];
+    /**
+     * The codec strings to try for a picture size and frame rate: the lowest level that allows them, then the next,
+     * as High, Main, and Baseline profile for H.264.
+     */
+    function encoderCodecs(kind, width, height, framerate) {
+        if (kind === 'vp9') {
+            const samples = width * height;
+            return VP9_LEVELS.filter(([, rate, size]) => samples <= size && samples * framerate <= rate).slice(0, 2).map(([level]) => `vp09.00.${level}.08`);
+        }
+        const blocks = Math.ceil(width / 16) * Math.ceil(height / 16);
+        const levels = AVC_LEVELS.filter(([, rate, size]) => blocks <= size && blocks * framerate <= rate).slice(0, 2).map(([level]) => level.toString(16).padStart(2, '0'));
+        return ['64', '4d', '42'].flatMap(profile => levels.map(level => `avc1.${profile}00${level}`));
+    }
+
     /** A video encoder setting the browser supports, at about 0.1 bits a pixel and never above `maxBitrate`. */
     async function videoConfig(kind, width, height, framerate, maxBitrate) {
         const pixels = width * height;
         // As streaming sites use, but never more than the original spent on the same picture area, so a smaller
         // resolution makes a smaller file.
         const bitrate = Math.round(Math.max(100e3, Math.min(40e6, pixels * framerate * 0.1, maxBitrate || Infinity)));
-        const codecs = kind === 'vp9'
-            ? (pixels > 2228224 ? ['vp09.00.50.08', 'vp09.00.51.08'] : pixels > 921600 ? ['vp09.00.40.08', 'vp09.00.41.08'] : ['vp09.00.31.08', 'vp09.00.21.08', 'vp09.00.10.08'])
-            : (pixels > 2228224 ? ['avc1.640033', 'avc1.4d0033'] : pixels > 921600 ? ['avc1.640028', 'avc1.4d0028', 'avc1.640033'] : ['avc1.64001f', 'avc1.4d001f', 'avc1.42001f', 'avc1.640028']);
-        for (const codec of codecs) {
+        for (const codec of encoderCodecs(kind, width, height, framerate)) {
             const config = { codec, width, height, bitrate, framerate };
             if (kind !== 'vp9') config.avc = { format: 'avc' };
             try {
@@ -473,6 +887,9 @@
             t._format.value = format;
             const short = video ? Math.min(video.codedWidth, video.codedHeight) : 0;
             const options = [webui.create('option', { value: '0', text: video ? `Original (${short}p)` : 'No video' })];
+            for (const height of UPSCALE_HEIGHTS) {
+                if (video && height > short) options.push(webui.create('option', { value: `${height}`, text: `${heightName(height)} (upscale)` }));
+            }
             for (const height of HEIGHTS) {
                 if (video && height < short) options.push(webui.create('option', { value: `${height}`, text: `${height}p` }));
             }
@@ -480,6 +897,7 @@
             t._resolution.disabled = !video;
             const fps = video ? video.sampleCount / Math.max(0.001, video.seconds || t._source.seconds) : 0;
             const rates = [webui.create('option', { value: '0', text: video ? `Original (${Math.round(fps * 100) / 100} fps)` : 'No video' })];
+            if (video && fps <= 60.5) rates.push(webui.create('option', { value: 'double', text: `Double (${Math.round(fps * 2)} fps)` }));
             for (const rate of FRAME_RATES) {
                 if (video && rate < fps - 0.5) rates.push(webui.create('option', { value: `${rate}`, text: `${rate} fps` }));
             }
@@ -513,6 +931,7 @@
             const audioOnly = !!FORMATS[format].audioOnly;
             const height = s.video && !audioOnly ? parseInt(t._resolution.value) || 0 : 0;
             const fps = s.video && !audioOnly ? parseFloat(t._fps.value) || 0 : 0;
+            const double = !!s.video && !audioOnly && t._fps.value === 'double';
             const channels = !s.audio || t._audio.value === 'keep' ? 0 : t._audio.value === 'none' ? -1 : parseInt(t._audio.value);
             // MP4 and MOV copy any track of another MP4 or MOV exactly, sample tables and all.
             const native = s.kind === 'mp4' && (format === 'mp4' || format === 'mov' || format === 'm4a');
@@ -520,7 +939,8 @@
             const plan = { format, audioOnly, video: null, audio: null };
             if (s.video && !audioOnly) {
                 const encodeAs = format === 'webm' ? 'vp9' : 'h264';
-                if (height || fps) plan.video = { action: 'encode', height, fps, encodeAs };
+                const upscale = height > Math.min(s.video.codedWidth, s.video.codedHeight);
+                if (height || fps || double) plan.video = { action: 'encode', height, fps, double, upscale, encodeAs };
                 else if (!holds('video', s.video)) plan.video = { action: 'encode', height: 0, encodeAs, reason: `${FORMATS[format].label} can't hold ${codecName(s.video.codecString)} video` };
                 else plan.video = { action: 'copy' };
             }
@@ -542,7 +962,11 @@
             const v = plan.video, a = plan.audio;
             if (v && v.action === 'encode') {
                 const as = v.encodeAs === 'vp9' ? 'VP9' : 'H.264';
-                const at = [v.height ? `${v.height}p` : '', v.fps ? `${v.fps} fps` : ''].filter(Boolean).join(' and ');
+                const fps = t._source.video.sampleCount / Math.max(0.001, t._source.video.seconds || t._source.seconds);
+                const at = [
+                    v.height ? (v.upscale ? `${heightName(v.height)} (upscaled)` : `${v.height}p`) : '',
+                    v.fps ? `${v.fps} fps` : v.double ? `${Math.round(fps * 2)} fps (twice the frames, made by motion interpolation)` : '',
+                ].filter(Boolean).join(' and ');
                 steps.push(at ? `re-encode the video at ${at} (${as})` : `re-encode the video as ${as}`);
                 if (v.reason) reasons.push(v.reason);
             }
@@ -654,7 +1078,7 @@
             const t = this;
             const track = source.video;
             if (typeof VideoDecoder === 'undefined' || typeof VideoEncoder === 'undefined') {
-                throw 'This browser can\'t re-encode video. Try a current version of Chrome, Edge, Firefox, or Safari.';
+                throw noCodecs('re-encode video');
             }
             const decoderConfig = { codec: track.codecString, codedWidth: track.codedWidth, codedHeight: track.codedHeight };
             if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
@@ -668,16 +1092,35 @@
             const width = even(track.codedWidth * scale), height = even(track.codedHeight * scale);
             const seconds = Math.max(0.001, track.seconds || source.seconds);
             const sourceRate = count / seconds;
-            const framerate = plan.fps || sourceRate;
+            const framerate = plan.fps || (plan.double ? sourceRate * 2 : sourceRate);
             const interval = plan.fps ? 1e6 / plan.fps : 0;
             let nextTime = null;
             const sourceBitrate = track.bytes * 8 / seconds;
-            // A different codec at the same size gets the same bits as the original, plus a little.
-            const config = await videoConfig(plan.encodeAs, width, height, framerate, sourceBitrate * scale * scale * 1.2);
-            if (!config) throw `This browser can't encode ${plan.encodeAs === 'vp9' ? 'VP9' : 'H.264'} video at ${width} × ${height}.`;
-            const canvas = new OffscreenCanvas(width, height);
-            const context = canvas.getContext('2d');
-            context.imageSmoothingQuality = 'high';
+            // A different codec or size gets the bits the original spent on the same picture area and frame rate,
+            // plus a little.
+            const config = await videoConfig(plan.encodeAs, width, height, framerate, sourceBitrate * scale * scale * (framerate / sourceRate) * 1.2);
+            if (!config) throw `This browser can't encode ${plan.encodeAs === 'vp9' ? 'VP9' : 'H.264'} video at ${width} × ${height} and ${Math.round(framerate)} fps.`;
+            // Upscaling and in-between frames run on the GPU. Smaller sizes are scaled by the browser.
+            let gpu = null;
+            if (plan.upscale || plan.double) {
+                try {
+                    gpu = new FrameGpu(track.codedWidth, track.codedHeight, width, height, !!plan.double);
+                } catch (ex) {
+                    if (plan.double) throw `Doubling the frame rate needs WebGL2 graphics, which this browser or device can't give: ${ex.message || ex}.`;
+                    t._notes.push('This browser can\'t give WebGL2 graphics, so the video was upscaled without sharpening.');
+                }
+            }
+            const canvas = gpu ? null : new OffscreenCanvas(width, height);
+            const context = canvas && canvas.getContext('2d');
+            if (context) context.imageSmoothingQuality = 'high';
+            let previous = null;
+            const frameLength = 1e6 / sourceRate;
+            const emit = (picture, timestamp, duration) => {
+                const scaled = new VideoFrame(picture, { timestamp: Math.round(timestamp), duration: Math.round(duration) || undefined });
+                encoder.encode(scaled, { keyFrame: kept % gop === 0 });
+                scaled.close();
+                kept++;
+            };
             const store = new FrameStore();
             const list = [];
             let description = null;
@@ -712,12 +1155,29 @@
                         nextTime += interval;
                         while (nextTime <= frame.timestamp) nextTime += interval;
                     }
-                    context.drawImage(frame, 0, 0, width, height);
-                    const scaled = new VideoFrame(canvas, { timestamp: frame.timestamp, duration: interval || frame.duration || undefined });
-                    frame.close();
-                    encoder.encode(scaled, { keyFrame: kept % gop === 0 });
-                    scaled.close();
-                    kept++;
+                    const timestamp = frame.timestamp, duration = frame.duration || frameLength;
+                    try {
+                        if (!gpu) {
+                            context.drawImage(frame, 0, 0, width, height);
+                            frame.close();
+                            emit(canvas, timestamp, interval || duration);
+                        } else {
+                            gpu.push(frame);
+                            frame.close();
+                            if (plan.double) {
+                                // The frame halfway between this one and the last, then this one, each for half as long.
+                                if (previous) emit(gpu.middle(), (previous.timestamp + timestamp) / 2, (timestamp - previous.timestamp) / 2);
+                                emit(gpu.latest(), timestamp, duration / 2);
+                            } else {
+                                emit(gpu.latest(), timestamp, interval || duration);
+                            }
+                        }
+                    } catch (ex) {
+                        if (frame.format !== null) frame.close();
+                        failure = failure || ex;
+                        return;
+                    }
+                    previous = { timestamp, duration };
                     if (done % 10 === 0) t._progressTo(done, count, `Video: frame ${done} of ${count}`);
                 },
                 error: e => { failure = failure || e; },
@@ -733,11 +1193,14 @@
             if (!t._cancelled && !failure) {
                 try {
                     await decoder.flush();
+                    // The last frame's second half: it is held, since there is no later frame to move towards.
+                    if (plan.double && previous && !failure) emit(gpu.latest(), previous.timestamp + previous.duration / 2, previous.duration / 2);
                     await encoder.flush();
                 } catch (ex) {
                     failure = failure || ex;
                 }
             }
+            if (gpu) gpu.close();
             if (decoder.state !== 'closed') decoder.close();
             if (encoder.state !== 'closed') encoder.close();
             if (failure) throw `The video could not be converted: ${failure.message || failure}`;
@@ -761,7 +1224,7 @@
             const t = this;
             const track = source.audio;
             if (typeof AudioDecoder === 'undefined' || typeof AudioEncoder === 'undefined') {
-                throw 'This browser can\'t re-encode audio. Try a current version of Chrome, Edge, Firefox, or Safari.';
+                throw noCodecs('re-encode audio');
             }
             const decoderConfig = { codec: track.codecString, sampleRate: Math.round(track.sampleRate), numberOfChannels: track.channels };
             if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
@@ -976,7 +1439,7 @@
         async _buildWav(source, plan) {
             const t = this;
             const track = source.audio;
-            if (typeof AudioDecoder === 'undefined') throw 'This browser can\'t decode audio. Try a current version of Chrome, Edge, Firefox, or Safari.';
+            if (typeof AudioDecoder === 'undefined') throw noCodecs('decode audio');
             const decoderConfig = { codec: track.codecString, sampleRate: Math.round(track.sampleRate), numberOfChannels: track.channels };
             if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
             const supported = track.codecString && await AudioDecoder.isConfigSupported(decoderConfig).then(r => r.supported, () => false);

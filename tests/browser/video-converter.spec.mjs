@@ -338,6 +338,21 @@ test('an encoder that fails ends the conversion with its error, and nothing more
     await expect(tool(page).locator('.result')).toBeHidden();
 });
 
+test('a page opened over plain http says re-encoding needs https, not a different browser', async ({ page }) => {
+    // Browsers only give WebCodecs to secure pages, so a page opened by its network address over http has none,
+    // even in Chrome, Edge, Firefox, or Safari.
+    await page.evaluate(() => {
+        Object.defineProperty(window, 'isSecureContext', { value: false });
+        delete window.VideoEncoder;
+        delete window.VideoDecoder;
+    });
+    await choose(page, 'sample.mp4');
+    await tool(page).locator('select.resolution').selectOption('144');
+    await tool(page).locator('button.convert').click();
+    await expect(tool(page).locator('.status')).toHaveText('Browsers only re-encode video and audio on secure pages, and this page was opened over plain http. Open it at an https address to convert it.');
+    await expect(tool(page).locator('button.convert')).toBeEnabled();
+});
+
 test('a lower frame rate keeps evenly spaced frames', async ({ page }) => {
     await choose(page, 'sample.mp4');
     await expect(tool(page).locator('select.fps option').first()).toHaveText('Original (30 fps)');
@@ -348,6 +363,98 @@ test('a lower frame rate keeps evenly spaced frames', async ({ page }) => {
     const video = track((await readOutput(page)).movie, 'video');
     expect([video.sampleCount, video.codedHeight]).toEqual([30, 144]);
     expect(Math.abs(video.playSeconds - 2)).toBeLessThan(0.1);
+});
+
+/**
+ * Decode every frame of the output's video track and give the brightness of row `y` of each, in the order they
+ * play. The converter's output is its drawing here, so the test checks the pixels.
+ */
+const outputRows = (page, y) => tool(page).evaluate(async (el, [read, y]) => {
+    const bytes = new Uint8Array(await el.output.arrayBuffer());
+    const out = await (0, eval)(`(${read})`)(bytes);
+    const video = out.movie.tracks.find(t => t.kind === 'video');
+    const view = new DataView(bytes.buffer);
+    let pos = 0, moov = null;
+    while (pos + 8 <= bytes.length) {
+        const size = view.getUint32(pos);
+        if (String.fromCharCode(...bytes.subarray(pos + 4, pos + 8)) === 'moov') moov = bytes.slice(pos, pos + size);
+        pos += size;
+    }
+    const samples = await webui.worker.mp4_samples(moov, false, video.index);
+    const frames = [];
+    let failed = null;
+    const canvas = new OffscreenCanvas(video.codedWidth, video.codedHeight);
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    const decoder = new VideoDecoder({
+        output: frame => {
+            context.drawImage(frame, 0, 0);
+            const pixels = context.getImageData(0, y, canvas.width, 1).data;
+            const row = [];
+            for (let x = 0; x < canvas.width; x++) row.push(Math.round(0.299 * pixels[x * 4] + 0.587 * pixels[x * 4 + 1] + 0.114 * pixels[x * 4 + 2]));
+            frames.push({ timestamp: frame.timestamp, row });
+            frame.close();
+        },
+        error: e => { failed = e; },
+    });
+    const config = { codec: video.codecString };
+    if (video.description.length) config.description = new Uint8Array(video.description);
+    decoder.configure(config);
+    for (let i = 0; i < samples.length; i += 6) {
+        decoder.decode(new EncodedVideoChunk({ type: samples[i + 5] ? 'key' : 'delta', timestamp: samples[i + 2] + samples[i + 3], data: bytes.subarray(samples[i], samples[i] + samples[i + 1]) }));
+    }
+    await decoder.flush();
+    if (failed) throw failed;
+    return frames.sort((a, b) => a.timestamp - b.timestamp).map(f => f.row);
+}, [READ.toString(), y]);
+
+/** Where the white square is in a row, and how many pixels are neither background nor square (a ghost). */
+function squareIn(row) {
+    const white = row.map((v, x) => v > 200 ? x : -1).filter(x => x >= 0);
+    return { left: white.length ? white[0] : null, right: white.length ? white.at(-1) : null, between: row.filter(v => v > 60 && v <= 200).length };
+}
+
+test('upscaling to 1440p or 4K is offered, and makes the larger picture', async ({ page }) => {
+    // short.mp4: the first 8 frames of sample.mp4. Headless Chromium draws WebGL in software, a few frames a second at
+    // 1440p, so a longer video would only make the test slow.
+    await choose(page, 'short.mp4');
+    await expect(tool(page).locator('select.resolution option')).toContainText(['Original (240p)', '4K, 2160p (upscale)', '1440p (upscale)', '144p']);
+    await tool(page).locator('select.resolution').selectOption('1440');
+    await expect(tool(page).locator('.plan')).toContainText('re-encode the video at 1440p (upscaled) (H.264)');
+    await convert(page);
+    const out = await readOutput(page);
+    expect(kinds(out.movie).map(t => [t.kind, t.kind === 'video' ? t.codedHeight : t.codecString])).toEqual([['video', 1440], ['audio', 'mp4a.40.2']]);
+    expect(await firstFrameSize(page)).toEqual([1920, 1440]);
+});
+
+test('doubling the frame rate makes each in-between frame by moving the picture halfway', async ({ page }) => {
+    // motion.mp4: a white 48 × 48 square on black, moving 6 pixels right each frame (its left edge at 40 + 6n), then
+    // a cut to plain gray.
+    await choose(page, 'motion.mp4');
+    await expect(tool(page).locator('select.fps option').nth(1)).toHaveText('Double (60 fps)');
+    await tool(page).locator('select.fps').selectOption('double');
+    await expect(tool(page).locator('.plan')).toContainText('re-encode the video at 60 fps (twice the frames, made by motion interpolation) (H.264)');
+    await convert(page);
+    const video = track((await readOutput(page)).movie, 'video');
+    expect(video.sampleCount).toBe(60);
+    expect(Math.abs(video.playSeconds - 1)).toBeLessThan(0.05);
+    const rows = await outputRows(page, 120);
+    expect(rows.length).toBe(60);
+    const source = rows.filter((_, i) => i % 2 === 0).map(squareIn);
+    const cut = source.findIndex(s => s.left === null);
+    expect(cut).toBeGreaterThan(10);
+    for (let n = 0; n + 1 < cut; n++) {
+        // Halfway between frames n and n + 1: one solid square 3 pixels on, not two faded ones.
+        const middle = squareIn(rows[n * 2 + 1]);
+        expect(Math.abs(middle.left - (source[n].left + 3)), `in-between frame ${n * 2 + 1}`).toBeLessThanOrEqual(1);
+        expect(Math.abs(middle.right - (source[n].right + 3)), `in-between frame ${n * 2 + 1}`).toBeLessThanOrEqual(1);
+        expect(middle.between, `in-between frame ${n * 2 + 1}`).toBeLessThanOrEqual(4);
+    }
+    // At the cut the earlier frame is held, rather than mixing the square into the gray.
+    const atCut = squareIn(rows[cut * 2 - 1]);
+    expect(Math.abs(atCut.left - source[cut - 1].left)).toBeLessThanOrEqual(1);
+    expect(atCut.between).toBeLessThanOrEqual(4);
+    // The last frame is held for its second half.
+    expect(squareIn(rows[59])).toEqual(source[29]);
 });
 
 test('M4A saves the audio alone, copied exactly', async ({ page }) => {

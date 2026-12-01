@@ -40,7 +40,7 @@
         {
             "url": "/video-converter",
             "name": "Video Converter",
-            "description": "Convert MP4, MOV, WebM, MKV, and MPEG-TS, change resolution, frame rate, or audio, extract audio, and remove metadata.",
+            "description": "Convert MP4, MOV, WebM, MKV, and MPEG-TS, upscale to 4K, double or lower the frame rate, change the audio, extract audio, and remove metadata.",
             "category": "video",
             "icon": "film"
         },

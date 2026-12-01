@@ -1,6 +1,7 @@
 //! Video files, read and written in the worker for the Video Converter. Decoding and encoding are done by the
 //! browser (WebCodecs); this module only reads and writes the files around the video and audio.
 
+pub mod h264;
 pub mod mkv;
 pub mod mp4;
 pub mod ts;
@@ -22,6 +23,29 @@ fn language(packed: u16) -> String {
 fn rotation(matrix: &[i32; 9]) -> i32 {
     let degrees = (matrix[1] as f64).atan2(matrix[0] as f64).to_degrees().round() as i32;
     (degrees + 360) % 360
+}
+
+/// The colours an H.264 stream says it uses, from the first sequence parameter set in its avcC description, as JSON
+/// with ITU-T H.273 codes, or an empty string when the description has none.
+/// ```javascript,ignore
+/// const colors = await webui.worker.h264_colors(description); // {"fullRange":true,"primaries":1,"transfer":1,"matrix":1}
+/// ```
+#[wasm_bindgen]
+pub fn h264_colors(description: &[u8]) -> String {
+    h264::avcc_sets(description)
+        .and_then(|(sps, _)| h264::sps(sps[0]))
+        .map(|s| json!({ "fullRange": s.full_range, "primaries": s.primaries, "transfer": s.transfer, "matrix": s.matrix }).to_string())
+        .unwrap_or_default()
+}
+
+/// A valid avcC description for an H.264 encoder's output, rebuilt from the parameter sets in its first key frame when
+/// the encoder's own is malformed, as Firefox's is.
+/// ```javascript,ignore
+/// description = await webui.worker.h264_repair_avcc(description, firstKeyFrame);
+/// ```
+#[wasm_bindgen]
+pub fn h264_repair_avcc(description: &[u8], key_frame: &[u8]) -> Vec<u8> {
+    h264::repair_avcc(description, key_frame)
 }
 
 /// Describe an MP4 or MOV movie from its moov box: its tracks and the metadata it carries, as JSON.

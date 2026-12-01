@@ -7,6 +7,8 @@
 //! parameter sets moved into an avcC description; AAC frames lose their ADTS headers, which become an
 //! AudioSpecificConfig.
 
+use super::h264::{avcc, sps_size};
+
 #[derive(Debug, Clone, Default)]
 pub struct TsTrack {
     pub pid: u16,
@@ -266,14 +268,8 @@ impl Reader {
         let track = &mut self.tracks[index];
         if track.description.is_empty() && !track.sps.is_empty() && !track.pps.is_empty() {
             let sps = &track.sps;
-            let mut avcc = vec![1, sps[1], sps[2], sps[3], 0xff, 0xe1];
-            avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-            avcc.extend_from_slice(sps);
-            avcc.push(1);
-            avcc.extend_from_slice(&(track.pps.len() as u16).to_be_bytes());
-            avcc.extend_from_slice(&track.pps);
             track.codec_string = format!("avc1.{:02x}{:02x}{:02x}", sps[1], sps[2], sps[3]);
-            track.description = avcc;
+            track.description = avcc(sps, &track.pps);
         }
         // Start at the first key frame with its parameter sets, so the video decodes from its first frame.
         if frame.is_empty() || (track.frames.is_empty() && (!key || track.description.is_empty())) {
@@ -430,123 +426,6 @@ fn nal_units(b: &[u8]) -> Vec<&[u8]> {
         out.push(&b[start..end]);
     }
     out
-}
-
-/// Bits of a NAL unit, with emulation prevention bytes removed, read as Exp-Golomb codes.
-struct Bits {
-    data: Vec<u8>,
-    pos: usize,
-}
-
-impl Bits {
-    fn new(nal: &[u8]) -> Self {
-        let mut data = Vec::with_capacity(nal.len());
-        let mut zeros = 0;
-        for &b in nal {
-            if zeros >= 2 && b == 3 {
-                zeros = 0;
-                continue;
-            }
-            zeros = if b == 0 { zeros + 1 } else { 0 };
-            data.push(b);
-        }
-        Self { data, pos: 0 }
-    }
-    fn bit(&mut self) -> Option<u32> {
-        let byte = *self.data.get(self.pos / 8)?;
-        let bit = (byte >> (7 - self.pos % 8)) & 1;
-        self.pos += 1;
-        Some(bit as u32)
-    }
-    fn bits(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0;
-        for _ in 0..n {
-            v = (v << 1) | self.bit()?;
-        }
-        Some(v)
-    }
-    fn ue(&mut self) -> Option<u32> {
-        let mut zeros = 0;
-        while self.bit()? == 0 {
-            zeros += 1;
-            if zeros > 31 {
-                return None;
-            }
-        }
-        Some((1u32 << zeros) - 1 + self.bits(zeros)?)
-    }
-    fn se(&mut self) -> Option<i32> {
-        let v = self.ue()?;
-        Some(if v % 2 == 1 { v.div_ceil(2) as i32 } else { -((v / 2) as i32) })
-    }
-}
-
-/// The picture size from an H.264 sequence parameter set, after cropping.
-pub fn sps_size(nal: &[u8]) -> Option<(u32, u32)> {
-    let mut r = Bits::new(nal);
-    r.bits(8)?; // NAL header
-    let profile = r.bits(8)?;
-    r.bits(16)?; // constraints and level
-    r.ue()?; // sps id
-    let mut chroma = 1;
-    if [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].contains(&profile) {
-        chroma = r.ue()?;
-        if chroma == 3 {
-            r.bit()?;
-        }
-        r.ue()?;
-        r.ue()?;
-        r.bit()?;
-        if r.bit()? == 1 {
-            for i in 0..if chroma == 3 { 12 } else { 8 } {
-                if r.bit()? == 1 {
-                    let size = if i < 6 { 16 } else { 64 };
-                    let (mut last, mut next) = (8i32, 8i32);
-                    for _ in 0..size {
-                        if next != 0 {
-                            next = (last + r.se()? + 256) % 256;
-                        }
-                        last = if next == 0 { last } else { next };
-                    }
-                }
-            }
-        }
-    }
-    r.ue()?; // log2 max frame num
-    let poc_type = r.ue()?;
-    if poc_type == 0 {
-        r.ue()?;
-    } else if poc_type == 1 {
-        r.bit()?;
-        r.se()?;
-        r.se()?;
-        for _ in 0..r.ue()? {
-            r.se()?;
-        }
-    }
-    r.ue()?; // max ref frames
-    r.bit()?;
-    let width_mbs = r.ue()? + 1;
-    let height_units = r.ue()? + 1;
-    let frame_mbs_only = r.bit()?;
-    if frame_mbs_only == 0 {
-        r.bit()?;
-    }
-    r.bit()?;
-    let mut width = width_mbs * 16;
-    let mut height = height_units * 16 * (2 - frame_mbs_only);
-    if r.bit()? == 1 {
-        let (left, right, top, bottom) = (r.ue()?, r.ue()?, r.ue()?, r.ue()?);
-        let (cx, cy) = match chroma {
-            0 => (1, 2 - frame_mbs_only),
-            1 => (2, 2 * (2 - frame_mbs_only)),
-            2 => (2, 2 - frame_mbs_only),
-            _ => (1, 2 - frame_mbs_only),
-        };
-        width = width.saturating_sub((left + right) * cx);
-        height = height.saturating_sub((top + bottom) * cy);
-    }
-    Some((width, height))
 }
 
 #[cfg(test)]

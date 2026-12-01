@@ -338,6 +338,48 @@ test('an encoder that fails ends the conversion with its error, and nothing more
     await expect(tool(page).locator('.result')).toBeHidden();
 });
 
+test('an encoder description with doubled header bytes, as Firefox gives, is rebuilt from the key frame', async ({ page }) => {
+    // A stand-in for Firefox 159's H.264 encoder: its description writes each parameter set's first byte twice and
+    // leaves out the reserved bits, and its key frames carry the correct parameter sets themselves.
+    await page.evaluate(() => {
+        const Real = window.VideoEncoder;
+        const be16 = n => [n >> 8, n & 255], be32 = n => [n >>> 24, (n >> 16) & 255, (n >> 8) & 255, n & 255];
+        window.VideoEncoder = class extends Real {
+            constructor(init) {
+                let sets = null;
+                super({
+                    ...init,
+                    output: (chunk, meta) => {
+                        const good = meta && meta.decoderConfig && meta.decoderConfig.description && new Uint8Array(meta.decoderConfig.description);
+                        if (good) {
+                            const spsLength = good[6] << 8 | good[7];
+                            const sps = [...good.subarray(8, 8 + spsLength)];
+                            const pps = [...good.subarray(11 + spsLength, 11 + spsLength + (good[9 + spsLength] << 8 | good[10 + spsLength]))];
+                            sets = [...be32(sps.length), ...sps, ...be32(pps.length), ...pps];
+                            const broken = [1, good[1], good[2], good[3], 3, 1, ...be16(sps.length + 1), sps[0], ...sps, 1, ...be16(pps.length + 1), pps[0], ...pps];
+                            meta = { ...meta, decoderConfig: { ...meta.decoderConfig, description: new Uint8Array(broken) } };
+                        }
+                        if (chunk.type === 'key' && sets) {
+                            const data = new Uint8Array(chunk.byteLength);
+                            chunk.copyTo(data);
+                            chunk = new EncodedVideoChunk({ type: 'key', timestamp: chunk.timestamp, duration: chunk.duration || undefined, data: new Uint8Array([...sets, ...data]) });
+                        }
+                        init.output(chunk, meta);
+                    },
+                });
+            }
+        };
+    });
+    await choose(page, 'sample.mp4');
+    await tool(page).locator('select.resolution').selectOption('144');
+    await convert(page);
+    const d = track((await readOutput(page)).movie, 'video').description;
+    // A valid avcC: version 1, reserved bits set, and a parameter set that starts with one SPS header byte, then the
+    // profile the description names.
+    expect([d[0], d[4], d[5], d[8] & 0x1f, d[9]]).toEqual([1, 0xff, 0xe1, 7, d[1]]);
+    expect(await firstFrameSize(page)).toEqual([192, 144]);
+});
+
 test('a page opened over plain http says re-encoding needs https, not a different browser', async ({ page }) => {
     // Browsers only give WebCodecs to secure pages, so a page opened by its network address over http has none,
     // even in Chrome, Edge, Firefox, or Safari.
@@ -456,6 +498,22 @@ test('doubling the frame rate makes each in-between frame by moving the picture 
     // The last frame is held for its second half.
     expect(squareIn(rows[59])).toEqual(source[29]);
 });
+
+for (const [change, option, value] of [['resized', 'select.resolution', '144'], ['doubled', 'select.fps', 'double']]) {
+    test(`a full-range video marked with the RGB matrix keeps its darkest levels when ${change}`, async ({ page }) => {
+        // fullrange.mp4: full-range H.264 marked with the RGB matrix, as ffmpeg's h264_vaapi screen recordings are,
+        // with three dark bands at levels 2, 8, and 14. Browsers ignore its full-range flag, so read as it is, levels
+        // below 16 all become black. The levels are the tool's output picture, so they are what is checked.
+        await choose(page, 'fullrange.mp4');
+        await tool(page).locator(option).selectOption(value);
+        await convert(page);
+        const [row] = await outputRows(page, 60);
+        const band = (from, to) => row.slice(Math.round(row.length * from), Math.round(row.length * to)).reduce((a, b) => a + b, 0) / Math.round(row.length * (to - from));
+        const [dark, middle, light] = [band(0.05, 0.28), band(0.38, 0.62), band(0.72, 0.95)];
+        expect(middle - dark, `bands ${[dark, middle, light]}`).toBeGreaterThan(3);
+        expect(light - middle, `bands ${[dark, middle, light]}`).toBeGreaterThan(3);
+    });
+}
 
 test('M4A saves the audio alone, copied exactly', async ({ page }) => {
     await choose(page, 'sample.mp4');

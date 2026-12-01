@@ -563,6 +563,46 @@ void main() {
         }
     }
 
+    /** WebCodecs names for ITU-T H.273 colour codes. */
+    const PRIMARIES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020', 12: 'smpte432' };
+    const TRANSFERS = { 1: 'bt709', 6: 'smpte170m', 8: 'linear', 13: 'iec61966-2-1', 16: 'pq', 18: 'hlg' };
+    const MATRICES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020-ncl' };
+    /**
+     * The colour space to read a full-range H.264 stream's frames with, or null when the browser's own reading is
+     * right. Screen recorders write full-range video, and some (ffmpeg's h264_vaapi) mark it with the RGB matrix, which
+     * makes Chrome and Firefox ignore the full-range flag: they read it as limited range, which clips the darkest and
+     * brightest levels and turns shadows into black patches. Unknown codes get the usual HD or SD ones.
+     */
+    function fullRangeColors(colors, height) {
+        if (!colors || !colors.fullRange) return null;
+        const hd = height >= 720;
+        return {
+            fullRange: true,
+            matrix: MATRICES[colors.matrix] || (hd ? 'bt709' : 'smpte170m'),
+            primaries: PRIMARIES[colors.primaries] || (hd ? 'bt709' : 'smpte170m'),
+            transfer: TRANSFERS[colors.transfer] || 'bt709',
+        };
+    }
+    /**
+     * A decoded frame as a new frame the browser reads correctly: its YUV planes marked with `colorSpace`, or its
+     * pixels as they are when the browser already gave RGB (Firefox does, read correctly, but its WebGL upload still
+     * reads the original YUV with the wrong range). Closes `frame`.
+     */
+    async function reread(frame, colorSpace) {
+        const rect = frame.visibleRect;
+        const rgb = /^(RGB|BGR)/.test(frame.format || '');
+        try {
+            const data = new Uint8Array(frame.allocationSize({ rect }));
+            const layout = await frame.copyTo(data, { rect });
+            const init = { format: frame.format, codedWidth: rect.width, codedHeight: rect.height, layout, timestamp: frame.timestamp, displayWidth: frame.displayWidth, displayHeight: frame.displayHeight };
+            if (frame.duration) init.duration = frame.duration;
+            if (!rgb) init.colorSpace = colorSpace;
+            return new VideoFrame(data, init);
+        } finally {
+            frame.close();
+        }
+    }
+
     /** H.264 levels: level_idc, most macroblocks a second, and most macroblocks a picture. */
     const AVC_LEVELS = [[31, 108000, 3600], [32, 216000, 5120], [40, 245760, 8192], [42, 522240, 8704], [50, 589824, 22080], [51, 983040, 36864], [52, 2073600, 36864], [60, 4177920, 139264], [61, 8355840, 139264], [62, 16711680, 139264]];
     /** VP9 levels: level, most luma samples a second, and most luma samples a picture. */
@@ -1086,6 +1126,10 @@ void main() {
             if (!supported) {
                 throw `This browser can't decode ${codecName(track.codecString)} video, so it can't re-encode it. Keep the original resolution and choose a format that can hold ${codecName(track.codecString)}, such as MKV, to remove the metadata only, or try another browser.`;
             }
+            // Frames of a full-range H.264 stream are read again with the right colours (see fullRangeColors).
+            const avc = family(track.codecString) === 'avc1' || family(track.codecString) === 'avc3';
+            const colors = avc && decoderConfig.description ? await webui.worker.h264_colors(decoderConfig.description) : '';
+            const fixColors = fullRangeColors(colors ? JSON.parse(colors) : null, track.codedHeight);
             const frames = await t._framesOf(source, track);
             const count = frames.length / FIELDS;
             const scale = plan.height ? plan.height / Math.min(track.codedWidth, track.codedHeight) : 1;
@@ -1123,7 +1167,7 @@ void main() {
             };
             const store = new FrameStore();
             const list = [];
-            let description = null;
+            let description = null, firstKey = null;
             let failure = null;
             let done = 0, kept = 0;
             const gop = Math.max(1, Math.round(framerate * 2));
@@ -1132,53 +1176,64 @@ void main() {
                     if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
                     const data = new Uint8Array(chunk.byteLength);
                     chunk.copyTo(data);
+                    if (!firstKey && chunk.type === 'key') firstKey = data;
                     list.push(store.add(data), data.length, chunk.timestamp, 0, chunk.duration || 0, chunk.type === 'key' ? 1 : 0);
                 },
                 error: e => { failure = failure || e; },
             });
             encoder.configure(config);
-            const decoder = new VideoDecoder({
-                output: frame => {
-                    // Once the encoder has failed it is closed, so frames still coming from the decoder are dropped.
-                    if (failure) {
+            // Frames read again with the right colours are handled in order, one after another, as copying them is
+            // asynchronous.
+            let chain = Promise.resolve(), pending = 0;
+            const handle = frame => {
+                // Once the encoder has failed it is closed, so frames still coming from the decoder are dropped.
+                if (failure) {
+                    frame.close();
+                    return;
+                }
+                done++;
+                // A lower frame rate keeps one frame each interval, evenly spaced, and drops the rest.
+                if (interval) {
+                    if (nextTime === null) nextTime = frame.timestamp;
+                    if (frame.timestamp + interval / 4 < nextTime) {
                         frame.close();
                         return;
                     }
-                    done++;
-                    // A lower frame rate keeps one frame each interval, evenly spaced, and drops the rest.
-                    if (interval) {
-                        if (nextTime === null) nextTime = frame.timestamp;
-                        if (frame.timestamp + interval / 4 < nextTime) {
-                            frame.close();
-                            return;
-                        }
-                        nextTime += interval;
-                        while (nextTime <= frame.timestamp) nextTime += interval;
-                    }
-                    const timestamp = frame.timestamp, duration = frame.duration || frameLength;
-                    try {
-                        if (!gpu) {
-                            context.drawImage(frame, 0, 0, width, height);
-                            frame.close();
-                            emit(canvas, timestamp, interval || duration);
+                    nextTime += interval;
+                    while (nextTime <= frame.timestamp) nextTime += interval;
+                }
+                const timestamp = frame.timestamp, duration = frame.duration || frameLength;
+                try {
+                    if (!gpu) {
+                        context.drawImage(frame, 0, 0, width, height);
+                        frame.close();
+                        emit(canvas, timestamp, interval || duration);
+                    } else {
+                        gpu.push(frame);
+                        frame.close();
+                        if (plan.double) {
+                            // The frame halfway between this one and the last, then this one, each for half as long.
+                            if (previous) emit(gpu.middle(), (previous.timestamp + timestamp) / 2, (timestamp - previous.timestamp) / 2);
+                            emit(gpu.latest(), timestamp, duration / 2);
                         } else {
-                            gpu.push(frame);
-                            frame.close();
-                            if (plan.double) {
-                                // The frame halfway between this one and the last, then this one, each for half as long.
-                                if (previous) emit(gpu.middle(), (previous.timestamp + timestamp) / 2, (timestamp - previous.timestamp) / 2);
-                                emit(gpu.latest(), timestamp, duration / 2);
-                            } else {
-                                emit(gpu.latest(), timestamp, interval || duration);
-                            }
+                            emit(gpu.latest(), timestamp, interval || duration);
                         }
-                    } catch (ex) {
-                        if (frame.format !== null) frame.close();
-                        failure = failure || ex;
-                        return;
                     }
-                    previous = { timestamp, duration };
-                    if (done % 10 === 0) t._progressTo(done, count, `Video: frame ${done} of ${count}`);
+                } catch (ex) {
+                    if (frame.format !== null) frame.close();
+                    failure = failure || ex;
+                    return;
+                }
+                previous = { timestamp, duration };
+                if (done % 10 === 0) t._progressTo(done, count, `Video: frame ${done} of ${count}`);
+            };
+            const decoder = new VideoDecoder({
+                output: frame => {
+                    if (!fixColors) return handle(frame);
+                    pending++;
+                    chain = chain.then(() => failure ? frame.close() : reread(frame, fixColors).then(handle))
+                        .catch(ex => { failure = failure || ex; })
+                        .finally(() => { pending--; });
                 },
                 error: e => { failure = failure || e; },
             });
@@ -1187,12 +1242,14 @@ void main() {
                 if (failure) return;
                 await room(decoder, 'decodeQueueSize');
                 await room(encoder, 'encodeQueueSize');
+                if (pending > MAX_QUEUE) await chain;
                 const at = i * FIELDS;
                 decoder.decode(new EncodedVideoChunk({ type: frames[at + 5] ? 'key' : 'delta', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
             }, () => t._cancelled || !!failure);
             if (!t._cancelled && !failure) {
                 try {
                     await decoder.flush();
+                    await chain;
                     // The last frame's second half: it is held, since there is no later frame to move towards.
                     if (plan.double && previous && !failure) emit(gpu.latest(), previous.timestamp + previous.duration / 2, previous.duration / 2);
                     await encoder.flush();
@@ -1200,11 +1257,14 @@ void main() {
                     failure = failure || ex;
                 }
             }
+            await chain;
             if (gpu) gpu.close();
             if (decoder.state !== 'closed') decoder.close();
             if (encoder.state !== 'closed') encoder.close();
             if (failure) throw `The video could not be converted: ${failure.message || failure}`;
             if (t._cancelled) throw 'Cancelled.';
+            // Firefox's H.264 encoder gives a malformed description; it is rebuilt from the first key frame.
+            if (description && plan.encodeAs !== 'vp9') description = await webui.worker.h264_repair_avcc(description, firstKey || new Uint8Array());
             const ratio = (track.width && track.codedWidth) ? track.width / track.codedWidth : 1;
             return {
                 video: true,

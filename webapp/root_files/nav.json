@@ -104,6 +104,76 @@
                 "name": "Video Converter",
                 "icon": "film",
                 "url": "/video-converter"
+            },
+            {
+                "name": "Trim Video",
+                "icon": "scissors",
+                "url": "/trim-video"
+            },
+            {
+                "name": "Compress Video",
+                "icon": "compress",
+                "url": "/compress-video"
+            },
+            {
+                "name": "Crop & Reframe Video",
+                "icon": "crop",
+                "url": "/crop-video"
+            },
+            {
+                "name": "Rotate & Flip Video",
+                "icon": "refresh",
+                "url": "/rotate-video"
+            },
+            {
+                "name": "Change Video Speed",
+                "icon": "fast-forward",
+                "url": "/change-video-speed"
+            },
+            {
+                "name": "Change Video Audio",
+                "icon": "volume",
+                "url": "/change-video-audio"
+            },
+            {
+                "name": "Video to GIF",
+                "icon": "images",
+                "url": "/video-to-gif"
+            },
+            {
+                "name": "GIF to MP4",
+                "icon": "video",
+                "url": "/gif-to-mp4"
+            },
+            {
+                "name": "Video Frame Grabber",
+                "icon": "camera",
+                "url": "/video-frame-grabber"
+            },
+            {
+                "name": "Extract Audio from Video",
+                "icon": "music",
+                "url": "/video-to-audio"
+            },
+            {
+                "name": "MOV to MP4 Converter",
+                "icon": "arrows-left-right",
+                "url": "/mov-to-mp4"
+            },
+            {
+                "name": "WebM to MP4 Converter",
+                "icon": "shuffle",
+                "url": "/webm-to-mp4"
+            },
+            {
+                "name": "MKV to MP4 Converter",
+                "icon": "file",
+                "url": "/mkv-to-mp4"
+            },
+            {
+                "name": "Remove Video Metadata",
+                "icon": "location|ban",
+                "url": "/remove-video-metadata"
             }
         ]
     },

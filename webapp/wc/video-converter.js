@@ -1,6 +1,7 @@
 /*!
- * Ap Tul Video Converter
- * Change a video's resolution, audio channels, or file type, and remove its metadata, in the browser.
+ * Ap Tul Video Tools
+ * Convert, trim, turn, crop, speed up, compress, and fix the sound of videos, save frames and GIFs, and turn GIFs into
+ * videos, in the browser.
  * Authored by Erik Gassler - Stoic Dreams
  * Copyright © 2026 Stoic Dreams - https://www.stoicdreams.com
  * Licensed under the MIT license - https://github.com/StoicDreams/MyFiCDN/blob/main/LICENSE
@@ -9,711 +10,98 @@
 {
     /*
      * <app-video-converter></app-video-converter>
+     * <app-video-converter format="mp4"></app-video-converter>
+     * <app-video-converter tool="trim"></app-video-converter>
      *
-     * The Rust worker reads and writes the files (src/video: mp4_* for MP4, MOV, and M4V, and mkv_* for WebM and MKV).
-     * The browser's own codecs (WebCodecs) decode and encode, and only for what changes: a track whose settings stay
-     * the same, and that the new format can hold, is copied untouched, so cleaning metadata alone is fast and loses
-     * nothing. The output file is built as a Blob from the new headers and slices of the original file, so large
-     * videos are never read into memory whole.
+     * tool: convert (the default), trim, rotate, frames, compress, gif, gif-to-video, crop, speed, or audio. Each shows
+     * only its own settings; the work is done by the video engine (video-engine.js, window.ApTulVideo).
+     * format: the output format chosen when a video is opened, for pages such as MOV to MP4 (mp4, mov, webm, mkv,
+     * m4a, weba, or wav).
      *
-     * Each track is described the same way whichever file it came from: its codec (a WebCodecs codec string) and
-     * description, sizes, and frames, six numbers each: offset, size, presentation time and duration in microseconds,
-     * and key frame (FRAME_FIELDS). MP4 tracks also keep their original sample tables, so MP4 to MP4 or MOV copies
-     * are exact.
+     * Every new video has its unnecessary metadata removed, as the converter always did.
      */
     const ACCEPT = '.mp4,.m4v,.mov,.qt,.webm,.mkv,.ts,.mts,.m2ts,video/mp4,video/quicktime,video/webm,video/x-matroska,video/mp2t';
-    const FIELDS = 6;
-    const HEIGHTS = [2160, 1440, 1080, 720, 480, 360, 240, 144];
-    const MAX_QUEUE = 12;
-    const CHUNK = 8 * 1048576;
-
-    /**
-     * Frames kept in Blobs rather than in memory: every 16 MB becomes a Blob, which the browser can keep on disk.
-     * Each frame's offset in the final Blob is its place in the frame table, so stored frames are sliced just like
-     * frames in the original file.
-     */
-    class FrameStore {
-        constructor() {
-            this.parts = [];
-            this.pending = [];
-            this.pendingSize = 0;
-            this.size = 0;
-        }
-        add(bytes) {
-            const offset = this.size;
-            this.pending.push(bytes);
-            this.pendingSize += bytes.length;
-            this.size += bytes.length;
-            if (this.pendingSize >= 16 * 1048576) this.flush();
-            return offset;
-        }
-        flush() {
-            if (!this.pending.length) return;
-            this.parts.push(new Blob(this.pending));
-            this.pending = [];
-            this.pendingSize = 0;
-        }
-        finish() {
-            this.flush();
-            return new Blob(this.parts);
-        }
-    }
-
-    /**
-     * Frames scaled, sharpened, and made in between on the GPU with WebGL2.
-     *
-     * Scaling is Lanczos-3 in two passes. Upscaled pixels are kept within their nearest source pixels, so edges don't
-     * ring, then sharpened, but never past the brightest and darkest pixel around them, so no halos appear.
-     *
-     * In-between frames come from motion found in 8 × 8 blocks, coarse to fine over a pyramid of half-size pictures.
-     * Each block of the new frame looks the same distance back into the earlier frame and forward into the later one,
-     * so every pixel gets a match, with no holes or overlaps. Each pixel then mixes the four nearest block motions,
-     * and standing still, weighted by how well each matches around that pixel, which keeps the edges of moving
-     * things clean. At a scene change the earlier frame is repeated rather than mixing two scenes.
-     */
-    class FrameGpu {
-        constructor(srcWidth, srcHeight, outWidth, outHeight, interpolate) {
-            const canvas = new OffscreenCanvas(outWidth, outHeight);
-            const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: true });
-            if (!gl || !gl.getExtension('EXT_color_buffer_float')) throw new Error('WebGL2 is not available');
-            const max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-            if (Math.max(srcWidth, srcHeight, outWidth, outHeight) > max) throw new Error(`this device's graphics can't hold pictures over ${max} pixels wide`);
-            Object.assign(this, { canvas, gl, srcWidth, srcHeight, outWidth, outHeight, interpolate, programs: {} });
-            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-            const rgba = (w, h, filter) => this._target(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, filter);
-            // Decoded frames upload at whatever size they are, then are drawn to the size the rest works in.
-            this.staging = rgba(1, 1, gl.LINEAR);
-            this.frames = [rgba(srcWidth, srcHeight, gl.LINEAR), rgba(srcWidth, srcHeight, gl.LINEAR)];
-            this.scaled = outWidth !== srcWidth || outHeight !== srcHeight;
-            this.sharpen = outWidth * outHeight > srcWidth * srcHeight;
-            if (this.scaled) {
-                this.across = rgba(outWidth, srcHeight, gl.NEAREST);
-                if (this.sharpen) this.upscaled = rgba(outWidth, outHeight, gl.NEAREST);
-            }
-            if (interpolate) {
-                this.levels = [];
-                let w = srcWidth, h = srcHeight;
-                while (true) {
-                    const bw = Math.ceil(w / 8), bh = Math.ceil(h / 8);
-                    this.levels.push({
-                        w, h, bw, bh,
-                        luma: [this._target(w, h, gl.R8, gl.RED, gl.UNSIGNED_BYTE, gl.LINEAR), this._target(w, h, gl.R8, gl.RED, gl.UNSIGNED_BYTE, gl.LINEAR)],
-                        motion: this._target(bw, bh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST),
-                    });
-                    if (this.levels.length >= 5 || Math.min(w, h) < 64) break;
-                    w = Math.ceil(w / 2);
-                    h = Math.ceil(h / 2);
-                }
-                const top = this.levels[0];
-                this.smooth = this._target(top.bw, top.bh, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST);
-                this.scene = this._target(1, 1, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, gl.NEAREST);
-                this.middleFrame = rgba(srcWidth, srcHeight, gl.LINEAR);
-            }
-            this.current = 0;
-            this.count = 0;
-        }
-        _target(w, h, internal, format, type, filter) {
-            const gl = this.gl;
-            const texture = gl.createTexture();
-            gl.bindTexture(gl.TEXTURE_2D, texture);
-            gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, format, type, null);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            const framebuffer = gl.createFramebuffer();
-            gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-            return { texture, framebuffer, w, h };
-        }
-        _program(name) {
-            const gl = this.gl;
-            if (this.programs[name]) return this.programs[name];
-            const compile = (type, source) => {
-                const shader = gl.createShader(type);
-                gl.shaderSource(shader, source);
-                gl.compileShader(shader);
-                if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) || `the ${name} shader did not compile`);
-                return shader;
-            };
-            const program = gl.createProgram();
-            gl.attachShader(program, compile(gl.VERTEX_SHADER, SHADERS.vertex));
-            gl.attachShader(program, compile(gl.FRAGMENT_SHADER, SHADERS.common + SHADERS[name]));
-            gl.linkProgram(program);
-            if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || `the ${name} shader did not link`);
-            const locations = {};
-            this.programs[name] = { program, at: key => key in locations ? locations[key] : (locations[key] = gl.getUniformLocation(program, key)) };
-            return this.programs[name];
-        }
-        /** Run one shader over a target (or the canvas, upright), with textures and uniforms by name. */
-        _draw(name, target, textures, uniforms = {}) {
-            const gl = this.gl;
-            const { program, at } = this._program(name);
-            gl.useProgram(program);
-            const w = target ? target.w : this.outWidth, h = target ? target.h : this.outHeight;
-            gl.bindFramebuffer(gl.FRAMEBUFFER, target ? target.framebuffer : null);
-            gl.viewport(0, 0, w, h);
-            gl.uniform2f(at('outSize'), w, h);
-            gl.uniform1i(at('flip'), target ? 0 : 1);
-            Object.entries(textures).forEach(([key, value], unit) => {
-                gl.activeTexture(gl.TEXTURE0 + unit);
-                gl.bindTexture(gl.TEXTURE_2D, value.texture);
-                gl.uniform1i(at(key), unit);
-                const size = at(`${key}Size`);
-                if (size) gl.uniform2f(size, value.w, value.h);
-            });
-            for (const [key, value] of Object.entries(uniforms)) {
-                const values = Array.isArray(value) ? value : [value];
-                if (key.startsWith('i')) gl[`uniform${values.length}i`](at(key), ...values);
-                else gl[`uniform${values.length}f`](at(key), ...values);
-            }
-            gl.drawArrays(gl.TRIANGLES, 0, 3);
-        }
-        /** Take the next decoded frame. */
-        push(frame) {
-            const gl = this.gl;
-            this.current = 1 - this.current;
-            this.count++;
-            const target = this.frames[this.current];
-            gl.bindTexture(gl.TEXTURE_2D, this.staging.texture);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-            this._draw('copy', target, { src: this.staging });
-            if (!this.interpolate) return;
-            const levels = this.levels;
-            this._draw('luma', levels[0].luma[this.current], { src: target });
-            for (let i = 1; i < levels.length; i++) this._draw('half', levels[i].luma[this.current], { src: levels[i - 1].luma[this.current] });
-        }
-        /** The latest frame, scaled, on the canvas. */
-        latest() {
-            this._output(this.frames[this.current]);
-            return this.canvas;
-        }
-        /** The frame halfway between the last two, scaled, on the canvas. */
-        middle() {
-            const later = this.current, earlier = 1 - later;
-            const levels = this.levels;
-            for (let i = levels.length - 1; i >= 0; i--) {
-                const level = levels[i], top = i === levels.length - 1;
-                this._draw('motion', level.motion,
-                    top ? { a: level.luma[earlier], b: level.luma[later] } : { a: level.luma[earlier], b: level.luma[later], parent: levels[i + 1].motion },
-                    { iRadius: top ? 6 : 2, iParent: top ? 0 : 1 });
-            }
-            this._draw('median', this.smooth, { motion: levels[0].motion });
-            this._draw('scene', this.scene, { motion: levels[levels.length - 1].motion });
-            this._draw('compose', this.middleFrame, { a: this.frames[earlier], b: this.frames[later], motion: this.smooth, scene: this.scene });
-            this._output(this.middleFrame);
-            return this.canvas;
-        }
-        _output(source) {
-            if (!this.scaled) {
-                this._draw('copy', null, { src: source });
-                return;
-            }
-            this._draw('lanczos', this.across, { src: source }, { direction: [1, 0] });
-            this._draw('lanczos', this.sharpen ? this.upscaled : null, { src: this.across }, { direction: [0, 1] });
-            if (this.sharpen) this._draw('sharpen', null, { src: this.upscaled }, { amount: 0.5 });
-        }
-        close() {
-            const lose = this.gl.getExtension('WEBGL_lose_context');
-            if (lose) lose.loseContext();
-        }
-    }
-
-    const SHADERS = {
-        // One triangle that covers the target.
-        vertex: `#version 300 es
-void main() {
-    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}`,
-        // Targets are stored top row first, as frames upload. Only the canvas is drawn flipped, so it shows upright.
-        common: `#version 300 es
-precision highp float;
-precision highp int;
-out vec4 color;
-uniform vec2 outSize;
-uniform bool flip;
-vec2 here() {
-    vec2 p = gl_FragCoord.xy;
-    if (flip) p.y = outSize.y - p.y;
-    return p;
-}
-float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
-`,
-        copy: `
-uniform sampler2D src;
-void main() { color = vec4(texture(src, here() / outSize).rgb, 1.0); }`,
-        luma: `
-uniform sampler2D src;
-void main() { color = vec4(luma(texture(src, here() / outSize).rgb)); }`,
-        // Sampling at the corner where four pixels meet averages them.
-        half: `
-uniform sampler2D src;
-uniform vec2 srcSize;
-void main() { color = vec4(texture(src, 2.0 * here() / srcSize).r); }`,
-        lanczos: `
-uniform sampler2D src;
-uniform vec2 srcSize;
-uniform vec2 direction;
-float lanczos(float x) {
-    x = abs(x);
-    if (x < 1e-5) return 1.0;
-    if (x >= 3.0) return 0.0;
-    float px = 3.14159265 * x;
-    return 3.0 * sin(px) * sin(px / 3.0) / (px * px);
-}
-void main() {
-    vec2 p = here() * srcSize / outSize;
-    vec2 across = vec2(1.0) - direction;
-    float scale = dot(outSize / srcSize, direction);
-    float stretch = min(scale, 1.0);
-    float centre = dot(p, direction);
-    int line = int(floor(dot(p, across)));
-    int last = int(dot(srcSize, direction)) - 1;
-    int lastLine = int(dot(srcSize, across)) - 1;
-    float reach = 3.0 / stretch;
-    int first = int(floor(centre - reach));
-    vec3 sum = vec3(0.0);
-    float total = 0.0;
-    for (int k = 0; k < 64; k++) {
-        int i = first + k;
-        if (float(i) > centre + reach) break;
-        float w = lanczos((float(i) + 0.5 - centre) * stretch);
-        int at = clamp(i, 0, last);
-        ivec2 xy = direction.x > 0.5 ? ivec2(at, clamp(line, 0, lastLine)) : ivec2(clamp(line, 0, lastLine), at);
-        sum += w * texelFetch(src, xy, 0).rgb;
-        total += w;
-    }
-    vec3 c = sum / total;
-    if (scale > 1.0) {
-        // Upscaling stays within the two nearest source pixels, so edges don't ring.
-        int near = int(floor(centre - 0.5));
-        ivec2 a = direction.x > 0.5 ? ivec2(clamp(near, 0, last), clamp(line, 0, lastLine)) : ivec2(clamp(line, 0, lastLine), clamp(near, 0, last));
-        ivec2 b = direction.x > 0.5 ? ivec2(clamp(near + 1, 0, last), clamp(line, 0, lastLine)) : ivec2(clamp(line, 0, lastLine), clamp(near + 1, 0, last));
-        vec3 ca = texelFetch(src, a, 0).rgb, cb = texelFetch(src, b, 0).rgb;
-        c = clamp(c, min(ca, cb), max(ca, cb));
-    }
-    color = vec4(c, 1.0);
-}`,
-        sharpen: `
-uniform sampler2D src;
-uniform float amount;
-void main() {
-    ivec2 q = ivec2(here());
-    ivec2 last = ivec2(outSize) - 1;
-    vec3 c = texelFetch(src, q, 0).rgb;
-    vec3 low = c, high = c, around = vec3(0.0);
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            if (x == 0 && y == 0) continue;
-            vec3 n = texelFetch(src, clamp(q + ivec2(x, y), ivec2(0), last), 0).rgb;
-            low = min(low, n);
-            high = max(high, n);
-            around += (x == 0 || y == 0) ? n * 2.0 : n;
-        }
-    }
-    vec3 blur = around / 12.0;
-    color = vec4(clamp(c + amount * (c - blur), low, high), 1.0);
-}`,
-        // One 8 × 8 block per fragment. The motion v runs from the earlier frame to the later one; the block, in the
-        // new frame, is matched at half of it back in the earlier frame and half of it forward in the later one.
-        motion: `
-uniform sampler2D a;
-uniform sampler2D b;
-uniform vec2 aSize;
-uniform sampler2D parent;
-uniform vec2 parentSize;
-uniform int iRadius;
-uniform int iParent;
-float sad(vec2 origin, vec2 v) {
-    float s = 0.0;
-    for (int y = 0; y < 8; y++) {
-        for (int x = 0; x < 8; x++) {
-            vec2 p = origin + vec2(float(x), float(y)) + 0.5;
-            s += abs(texture(a, (p - 0.5 * v) / aSize).r - texture(b, (p + 0.5 * v) / aSize).r);
-        }
-    }
-    return s / 64.0;
-}
-vec2 parentAt(ivec2 block) {
-    return 2.0 * texelFetch(parent, clamp(block, ivec2(0), ivec2(parentSize) - 1), 0).xy;
-}
-void main() {
-    ivec2 block = ivec2(gl_FragCoord.xy);
-    vec2 origin = vec2(block * 8);
-    vec2 guess = vec2(0.0);
-    float best = 1e9;
-    vec2 bestV = vec2(0.0);
-    // Standing still, and the motion found for this block and its neighbours one level coarser.
-    vec2 candidates[6];
-    int count = 1;
-    candidates[0] = vec2(0.0);
-    if (iParent == 1) {
-        ivec2 up = block / 2;
-        guess = parentAt(up);
-        candidates[1] = guess;
-        candidates[2] = parentAt(up + ivec2(1, 0));
-        candidates[3] = parentAt(up - ivec2(1, 0));
-        candidates[4] = parentAt(up + ivec2(0, 1));
-        candidates[5] = parentAt(up - ivec2(0, 1));
-        count = 6;
-    }
-    for (int i = 0; i < 6; i++) {
-        if (i >= count) break;
-        vec2 v = candidates[i];
-        float cost = sad(origin, v) + 0.002 * (abs(v.x - guess.x) + abs(v.y - guess.y));
-        if (cost < best) { best = cost; bestV = v; }
-    }
-    vec2 start = bestV;
-    for (int y = -iRadius; y <= iRadius; y++) {
-        for (int x = -iRadius; x <= iRadius; x++) {
-            vec2 v = start + vec2(float(x), float(y));
-            float cost = sad(origin, v) + 0.002 * (abs(v.x - guess.x) + abs(v.y - guess.y)) + 0.001 * (abs(v.x) + abs(v.y));
-            if (cost < best) { best = cost; bestV = v; }
-        }
-    }
-    color = vec4(bestV, sad(origin, bestV), 1.0);
-}`,
-        // The motion of each block that sits closest to all its neighbours', so a stray match doesn't stand out.
-        median: `
-uniform sampler2D motion;
-uniform vec2 motionSize;
-void main() {
-    ivec2 block = ivec2(gl_FragCoord.xy);
-    ivec2 last = ivec2(motionSize) - 1;
-    vec2 v[9];
-    int n = 0;
-    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) v[n++] = texelFetch(motion, clamp(block + ivec2(x, y), ivec2(0), last), 0).xy;
-    float best = 1e9;
-    vec2 chosen = v[4];
-    for (int i = 0; i < 9; i++) {
-        float d = 0.0;
-        for (int j = 0; j < 9; j++) d += abs(v[i].x - v[j].x) + abs(v[i].y - v[j].y);
-        if (d < best) { best = d; chosen = v[i]; }
-    }
-    color = vec4(chosen, texelFetch(motion, block, 0).z, 1.0);
-}`,
-        // How well the coarsest blocks matched, on average: a new scene matches badly everywhere.
-        scene: `
-uniform sampler2D motion;
-uniform vec2 motionSize;
-void main() {
-    ivec2 size = ivec2(motionSize);
-    float sum = 0.0;
-    for (int y = 0; y < size.y; y++) for (int x = 0; x < size.x; x++) sum += texelFetch(motion, ivec2(x, y), 0).z;
-    color = vec4(sum / float(size.x * size.y));
-}`,
-        compose: `
-uniform sampler2D a;
-uniform sampler2D b;
-uniform vec2 aSize;
-uniform sampler2D motion;
-uniform vec2 motionSize;
-uniform sampler2D scene;
-float mismatch(vec2 p, vec2 v) {
-    float e = 0.0;
-    for (int i = 0; i < 5; i++) {
-        vec2 o = i == 0 ? vec2(0.0) : i == 1 ? vec2(1.0, 0.0) : i == 2 ? vec2(-1.0, 0.0) : i == 3 ? vec2(0.0, 1.0) : vec2(0.0, -1.0);
-        e += abs(luma(texture(a, (p + o - 0.5 * v) / aSize).rgb) - luma(texture(b, (p + o + 0.5 * v) / aSize).rgb));
-    }
-    return e / 5.0;
-}
-void main() {
-    vec2 p = gl_FragCoord.xy;
-    if (texelFetch(scene, ivec2(0), 0).r > 0.1) {
-        color = vec4(texture(a, p / aSize).rgb, 1.0);
-        return;
-    }
-    vec2 g = p / 8.0 - 0.5;
-    ivec2 corner = ivec2(floor(g));
-    vec2 f = g - floor(g);
-    ivec2 last = ivec2(motionSize) - 1;
-    vec3 sum = vec3(0.0);
-    float total = 0.0;
-    for (int i = 0; i < 5; i++) {
-        vec2 v = vec2(0.0);
-        float near = 0.25;
-        if (i < 4) {
-            ivec2 side = ivec2(i & 1, i >> 1);
-            v = texelFetch(motion, clamp(corner + side, ivec2(0), last), 0).xy;
-            near = (side.x == 1 ? f.x : 1.0 - f.x) * (side.y == 1 ? f.y : 1.0 - f.y) + 0.05;
-        }
-        float e = mismatch(p, v);
-        float w = near / (e * e + 1e-4);
-        sum += w * 0.5 * (texture(a, (p - 0.5 * v) / aSize).rgb + texture(b, (p + 0.5 * v) / aSize).rgb);
-        total += w;
-    }
-    color = vec4(sum / total, 1.0);
-}`,
-    };
-
-    const FORMATS = {
-        mp4: { label: 'MP4', ext: 'mp4', mime: 'video/mp4' },
-        mov: { label: 'MOV', ext: 'mov', mime: 'video/quicktime' },
-        webm: { label: 'WebM', ext: 'webm', mime: 'video/webm' },
-        mkv: { label: 'MKV', ext: 'mkv', mime: 'video/x-matroska' },
-        m4a: { label: 'M4A', ext: 'm4a', mime: 'audio/mp4', audioOnly: true },
-        weba: { label: 'WebM audio', ext: 'webm', mime: 'audio/webm', audioOnly: true },
-        wav: { label: 'WAV', ext: 'wav', mime: 'audio/wav', audioOnly: true },
-    };
-    /** The codecs each format can hold, by the first part of their codec string. */
-    const HOLDS = {
-        mp4: { video: ['avc1', 'avc3', 'hvc1', 'hev1', 'av01'], audio: ['mp4a', 'opus'] },
-        mov: { video: ['avc1', 'avc3', 'hvc1', 'hev1', 'av01'], audio: ['mp4a', 'opus'] },
-        webm: { video: ['vp8', 'vp09', 'av01'], audio: ['opus', 'vorbis'] },
-        mkv: { video: ['avc1', 'avc3', 'hvc1', 'hev1', 'av01', 'vp8', 'vp09'], audio: ['mp4a', 'opus', 'vorbis', 'flac', 'mp3'] },
-        m4a: { video: [], audio: ['mp4a', 'opus'] },
-        weba: { video: [], audio: ['opus', 'vorbis'] },
-        wav: { video: [], audio: [] },
-    };
+    const TOOLS = ['convert', 'trim', 'rotate', 'frames', 'compress', 'gif', 'gif-to-video', 'crop', 'speed', 'audio'];
     const FRAME_RATES = [60, 50, 30, 25, 24, 20, 15, 12, 10];
     /** Sizes a video can be upscaled to, by its short side. */
     const UPSCALE_HEIGHTS = [2160, 1440];
     const heightName = height => height === 2160 ? '4K, 2160p' : `${height}p`;
-    const CODEC_NAMES = { avc1: 'H.264', avc3: 'H.264', hvc1: 'HEVC', hev1: 'HEVC', av01: 'AV1', vp8: 'VP8', vp09: 'VP9', mp4a: 'AAC', opus: 'Opus', vorbis: 'Vorbis', flac: 'FLAC', mp3: 'MP3' };
-
-    const family = codec => `${codec || ''}`.split('.')[0];
-    const codecName = codec => CODEC_NAMES[family(codec)] || codec || 'an unknown codec';
-    /**
-     * Why the browser gives no video or audio codecs. Browsers only give them to secure pages, so a page opened over
-     * plain http, such as on a network address, has none even in a browser that has them.
-     */
-    const noCodecs = what => window.isSecureContext
-        ? `This browser can't ${what}. Try a current version of Chrome, Edge, Firefox, or Safari.`
-        : `Browsers only ${what === 'decode audio' ? 'decode audio' : 're-encode video and audio'} on secure pages, and this page was opened over plain http. Open it at an https address to convert it.`;
-    const formatBytes = n => n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : n < 1073741824 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1073741824).toFixed(2)} GB`;
-    const formatTime = s => {
-        s = Math.max(0, Math.round(s || 0));
-        const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-        return h ? `${h}:${`${m}`.padStart(2, '0')}:${`${sec}`.padStart(2, '0')}` : `${m}:${`${sec}`.padStart(2, '0')}`;
-    };
-    const even = n => Math.max(2, Math.round(n / 2) * 2);
-    const channelName = n => n === 1 ? 'mono' : n === 2 ? 'stereo' : `${n} channels`;
-    /** A three letter language as MP4 packs it. */
-    const packLanguage = lang => /^[a-z]{3}$/.test(lang || '') ? [...lang].reduce((v, c) => (v << 5) | (c.charCodeAt(0) - 0x60), 0) : 0x55c4;
-    /** The MP4 display matrix that turns a picture of this size clockwise. */
-    function matrixFor(rotation, width, height) {
-        const one = 0x10000, w = 0x40000000;
-        switch (((rotation % 360) + 360) % 360) {
-            case 90: return [0, one, 0, -one, 0, 0, height * one, 0, w];
-            case 180: return [-one, 0, 0, 0, -one, 0, width * one, height * one, w];
-            case 270: return [0, -one, 0, one, 0, 0, 0, width * one, w];
-            default: return [one, 0, 0, 0, one, 0, 0, 0, w];
-        }
-    }
-    /** Opus's start-up delay in 48 kHz samples, from its OpusHead. */
-    const opusPreSkip = head => head && head.length >= 12 && head[8] === 1 ? head[10] | (head[11] << 8) : 312;
-
-    /** The top-level boxes of an MP4 or MOV file, read 16 bytes at a time. */
-    async function topBoxes(file) {
-        const boxes = [];
-        let pos = 0;
-        while (pos + 8 <= file.size && boxes.length < 500000) {
-            const view = new DataView(await file.slice(pos, pos + 16).arrayBuffer());
-            let size = view.getUint32(0);
-            const type = String.fromCharCode(view.getUint8(4), view.getUint8(5), view.getUint8(6), view.getUint8(7));
-            if (size === 1) size = Number(view.getBigUint64(8));
-            else if (size === 0) size = file.size - pos;
-            if (size < 8) break;
-            boxes.push({ type, pos, size });
-            pos += size;
-        }
-        return boxes;
-    }
-
-    /** Wait until a codec has room for more work, so memory stays small. */
-    function room(codec, size) {
-        if (codec.state !== 'configured' || codec[size] < MAX_QUEUE) return Promise.resolve();
-        return new Promise(resolve => {
-            const check = () => {
-                if (codec.state !== 'configured' || codec[size] < MAX_QUEUE) {
-                    codec.removeEventListener('dequeue', check);
-                    resolve();
-                }
-            };
-            codec.addEventListener('dequeue', check);
+    /** What each tool adds to a file's name. */
+    const SUFFIX = { trim: '-trimmed', rotate: '-rotated', compress: '-compressed', crop: '-cropped', speed: '', audio: '-new-audio', 'gif-to-video': '' };
+    const ASPECTS = { original: 0, '16:9': 16 / 9, '9:16': 9 / 16, '1:1': 1, '4:5': 4 / 5, '4:3': 4 / 3, '21:9': 21 / 9 };
+    const V = () => window.ApTulVideo;
+    /** The engine, once its script (preloaded when the tool connects) has run. */
+    function engine() {
+        if (window.ApTulVideo) return Promise.resolve(window.ApTulVideo);
+        const script = [...document.scripts].find(el => /\/video-engine(\.min)?\.js/.test(el.src));
+        if (!script) return Promise.reject('The video tools did not load. Reload the page to try again.');
+        return new Promise((resolve, reject) => {
+            script.addEventListener('load', () => resolve(window.ApTulVideo));
+            script.addEventListener('error', () => reject('The video tools did not load. Reload the page to try again.'));
         });
     }
-
-    /**
-     * Read frames from the file in order, in reads of up to a few megabytes, and hand each one to `each`.
-     * Neighbouring frames are read together, so a long video isn't thousands of tiny reads.
-     */
-    async function eachFrame(file, frames, each, cancelled) {
-        const count = frames.length / FIELDS;
-        let i = 0;
-        while (i < count) {
-            if (cancelled()) return;
-            const start = frames[i * FIELDS];
-            let end = start + frames[i * FIELDS + 1];
-            let last = i;
-            while (last + 1 < count && end - start < 4 * 1048576) {
-                const next = frames[(last + 1) * FIELDS];
-                if (next < start || next > end + 65536) break;
-                end = Math.max(end, next + frames[(last + 1) * FIELDS + 1]);
-                last++;
-            }
-            const bytes = new Uint8Array(await file.slice(start, end).arrayBuffer());
-            for (let j = i; j <= last; j++) {
-                const at = frames[j * FIELDS] - start;
-                await each(j, bytes.subarray(at, at + frames[j * FIELDS + 1]));
-            }
-            i = last + 1;
-        }
-    }
-
-    /** WebCodecs names for ITU-T H.273 colour codes. */
-    const PRIMARIES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020', 12: 'smpte432' };
-    const TRANSFERS = { 1: 'bt709', 6: 'smpte170m', 8: 'linear', 13: 'iec61966-2-1', 16: 'pq', 18: 'hlg' };
-    const MATRICES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020-ncl' };
-    /**
-     * The colour space to read a full-range H.264 stream's frames with, or null when the browser's own reading is
-     * right. Screen recorders write full-range video, and some (ffmpeg's h264_vaapi) mark it with the RGB matrix, which
-     * makes Chrome and Firefox ignore the full-range flag: they read it as limited range, which clips the darkest and
-     * brightest levels and turns shadows into black patches. Unknown codes get the usual HD or SD ones.
-     */
-    function fullRangeColors(colors, height) {
-        if (!colors || !colors.fullRange) return null;
-        const hd = height >= 720;
-        return {
-            fullRange: true,
-            matrix: MATRICES[colors.matrix] || (hd ? 'bt709' : 'smpte170m'),
-            primaries: PRIMARIES[colors.primaries] || (hd ? 'bt709' : 'smpte170m'),
-            transfer: TRANSFERS[colors.transfer] || 'bt709',
-        };
-    }
-    /**
-     * A decoded frame as a new frame the browser reads correctly: its YUV planes marked with `colorSpace`, or its
-     * pixels as they are when the browser already gave RGB (Firefox does, read correctly, but its WebGL upload still
-     * reads the original YUV with the wrong range). Closes `frame`.
-     */
-    async function reread(frame, colorSpace) {
-        const rect = frame.visibleRect;
-        const rgb = /^(RGB|BGR)/.test(frame.format || '');
-        try {
-            const data = new Uint8Array(frame.allocationSize({ rect }));
-            const layout = await frame.copyTo(data, { rect });
-            const init = { format: frame.format, codedWidth: rect.width, codedHeight: rect.height, layout, timestamp: frame.timestamp, displayWidth: frame.displayWidth, displayHeight: frame.displayHeight };
-            if (frame.duration) init.duration = frame.duration;
-            if (!rgb) init.colorSpace = colorSpace;
-            return new VideoFrame(data, init);
-        } finally {
-            frame.close();
-        }
-    }
-
-    /** H.264 levels: level_idc, most macroblocks a second, and most macroblocks a picture. */
-    const AVC_LEVELS = [[31, 108000, 3600], [32, 216000, 5120], [40, 245760, 8192], [42, 522240, 8704], [50, 589824, 22080], [51, 983040, 36864], [52, 2073600, 36864], [60, 4177920, 139264], [61, 8355840, 139264], [62, 16711680, 139264]];
-    /** VP9 levels: level, most luma samples a second, and most luma samples a picture. */
-    const VP9_LEVELS = [[10, 829440, 36864], [11, 2764800, 73728], [20, 4608000, 122880], [21, 9216000, 245760], [30, 20736000, 552960], [31, 36864000, 983040], [40, 83558400, 2228224], [41, 160432128, 2228224], [50, 311951360, 8912896], [51, 588251136, 8912896], [52, 1176502272, 8912896], [61, 2353004544, 35651584], [62, 4706009088, 35651584]];
-    /**
-     * The codec strings to try for a picture size and frame rate: the lowest level that allows them, then the next,
-     * as High, Main, and Baseline profile for H.264.
-     */
-    function encoderCodecs(kind, width, height, framerate) {
-        if (kind === 'vp9') {
-            const samples = width * height;
-            return VP9_LEVELS.filter(([, rate, size]) => samples <= size && samples * framerate <= rate).slice(0, 2).map(([level]) => `vp09.00.${level}.08`);
-        }
-        const blocks = Math.ceil(width / 16) * Math.ceil(height / 16);
-        const levels = AVC_LEVELS.filter(([, rate, size]) => blocks <= size && blocks * framerate <= rate).slice(0, 2).map(([level]) => level.toString(16).padStart(2, '0'));
-        return ['64', '4d', '42'].flatMap(profile => levels.map(level => `avc1.${profile}00${level}`));
-    }
-
-    /** A video encoder setting the browser supports, at about 0.1 bits a pixel and never above `maxBitrate`. */
-    async function videoConfig(kind, width, height, framerate, maxBitrate) {
-        const pixels = width * height;
-        // As streaming sites use, but never more than the original spent on the same picture area, so a smaller
-        // resolution makes a smaller file.
-        const bitrate = Math.round(Math.max(100e3, Math.min(40e6, pixels * framerate * 0.1, maxBitrate || Infinity)));
-        for (const codec of encoderCodecs(kind, width, height, framerate)) {
-            const config = { codec, width, height, bitrate, framerate };
-            if (kind !== 'vp9') config.avc = { format: 'avc' };
-            try {
-                if ((await VideoEncoder.isConfigSupported(config)).supported) return config;
-            } catch (_) { }
-        }
-        return null;
-    }
-
-    /** An audio encoder setting: AAC where the format and browser allow it, or Opus, which every browser can encode. */
-    async function audioConfig(codecs, sampleRate, numberOfChannels) {
-        for (const codec of codecs) {
-            const config = { codec, sampleRate, numberOfChannels, bitrate: numberOfChannels === 1 ? 96000 : 160000 };
-            try {
-                if ((await AudioEncoder.isConfigSupported(config)).supported) return config;
-            } catch (_) { }
-        }
-        return null;
-    }
-
-    /** Mix audio to one or two channels. Surround is folded down the usual way: centre and rears at -3 dB. */
-    function mixChannels(planes, frames, target) {
-        const n = planes.length;
-        const left = new Float32Array(frames), right = new Float32Array(frames);
-        if (n === 1) {
-            left.set(planes[0]);
-            right.set(planes[0]);
-        } else if (n === 2) {
-            left.set(planes[0]);
-            right.set(planes[1]);
-        } else {
-            const k = Math.SQRT1_2;
-            const [l, r, c, , ls, rs] = planes;
-            for (let i = 0; i < frames; i++) {
-                left[i] = l[i] + (c ? k * c[i] : 0) + (ls ? k * ls[i] : 0);
-                right[i] = r[i] + (c ? k * c[i] : 0) + (rs ? k * rs[i] : 0);
-            }
-        }
-        if (target === 2) {
-            const out = new Float32Array(frames * 2);
-            out.set(left, 0);
-            out.set(right, frames);
-            return out;
-        }
-        const out = new Float32Array(frames);
-        for (let i = 0; i < frames; i++) out[i] = (left[i] + right[i]) / 2;
-        return out;
-    }
-
-    /**
-     * MP4 sample tables (decode time, composition offset, and duration in `timescale` ticks) for frames given by
-     * presentation time. Decode times are the presentation times in order, so reordered frames get offsets.
-     */
-    function mp4Samples(frames, timescale) {
-        const count = frames.length / FIELDS;
-        const pts = new Array(count);
-        for (let i = 0; i < count; i++) pts[i] = Math.round(frames[i * FIELDS + 2] * timescale / 1e6);
-        const sorted = [...pts].sort((a, b) => a - b);
-        const out = new Float64Array(count * FIELDS);
-        let last = 1;
-        for (let i = 0; i < count; i++) {
-            const dts = sorted[i];
-            const given = Math.round(frames[i * FIELDS + 4] * timescale / 1e6);
-            const duration = i + 1 < count ? Math.max(1, sorted[i + 1] - dts) : Math.max(1, given || last);
-            last = duration;
-            out.set([frames[i * FIELDS], frames[i * FIELDS + 1], dts - sorted[0], pts[i] - dts, duration, frames[i * FIELDS + 5]], i * FIELDS);
-        }
-        return { samples: out, first: sorted[0] || 0 };
-    }
+    // The formats, for showing which ones a tool offers before the engine has loaded.
+    const V0 = { FORMATS: { mp4: {}, mov: {}, webm: {}, mkv: {}, m4a: { audioOnly: true }, weba: { audioOnly: true }, wav: { audioOnly: true } } };
 
     webui.define('app-video-converter', {
+        preload: 'app:video-engine',
+        attr: ['tool', 'format'],
         constructor() {
             const t = this;
             const q = selector => t.template.querySelector(selector);
+            t._tool = 'convert';
             t._drop = q('.pick');
-            t._file = q('input[type=file]');
+            t._file = q('input.video-file');
+            t._fileButton = q('.file-button span');
             t._fileName = q('.file-name');
             t._status = q('.status');
             t._about = q('.about');
             t._summary = q('.summary');
+            t._metadataBox = q('.metadata-box');
             t._metadata = q('.metadata');
+            t._sourceVideo = q('video.source');
+            t._previewBox = q('.preview-box');
+            t._previewCanvas = q('canvas.preview');
+            t._settings = q('.settings');
             t._format = q('select.format');
             t._resolution = q('select.resolution');
             t._fps = q('select.fps');
             t._audio = q('select.audio');
+            t._start = q('input.start');
+            t._end = q('input.end');
+            t._cutMode = q('select.cut-mode');
+            t._turn = q('select.turn');
+            t._flip = q('select.flip');
+            t._turnMethod = q('select.turn-method');
+            t._frameTime = q('input.frame-time');
+            t._frameClock = q('input.frame-clock');
+            t._imageType = q('select.image-type');
+            t._sheet = q('select.sheet');
+            t._saveFrame = q('button.save-frame');
+            t._makeSheet = q('button.make-sheet');
+            t._target = q('select.target');
+            t._targetMb = q('input.target-mb');
+            t._gifFps = q('select.gif-fps');
+            t._gifWidth = q('select.gif-width');
+            t._gifFormat = q('select.gif-format');
+            t._loops = q('select.loops');
+            t._background = q('select.background');
+            t._aspect = q('select.aspect');
+            t._fill = q('select.fill');
+            t._zoom = q('input.zoom');
+            t._posX = q('input.pos-x');
+            t._posY = q('input.pos-y');
+            t._speed = q('select.speed');
+            t._reverse = q('input.reverse');
+            t._keepPitch = q('input.keep-pitch');
+            t._smooth = q('input.smooth');
+            t._volume = q('select.volume');
+            t._loudness = q('select.loudness');
+            t._soundtrack = q('select.soundtrack');
+            t._musicFile = q('input.music-file');
+            t._loopMusic = q('input.loop-music');
             t._plan = q('.plan');
+            t._buttons = q('.buttons');
             t._convert = q('button.convert');
             t._cancel = q('button.cancel');
             t._progressBox = q('.progress');
@@ -721,7 +109,8 @@ void main() {
             t._progressText = q('.progress-text');
             t._result = q('.result');
             t._resultText = q('.result-text');
-            t._preview = q('video');
+            t._preview = q('video.output');
+            t._image = q('img.output');
             t._name = q('input.name');
             t._download = q('button.download');
             t._file.addEventListener('change', ev => {
@@ -751,20 +140,72 @@ void main() {
                 t._drop.removeAttribute('dragging');
                 t.load(file);
             });
-            for (const select of [t._format, t._resolution, t._fps, t._audio]) {
-                select.addEventListener('change', ev => {
-                    ev.stopPropagation();
+            // Every setting re-describes the plan; settings that change the picture redraw the preview too.
+            t._settings.addEventListener('change', ev => {
+                ev.stopPropagation();
+                if (ev.target === t._musicFile) return t._showPlan();
+                if (ev.target === t._frameClock) {
+                    const s = V().parseClock(t._frameClock.value);
+                    if (Number.isFinite(s)) t._frameTime.value = `${s}`;
+                }
+                t._showPlan();
+                t._updatePreview();
+            });
+            t._settings.addEventListener('input', ev => {
+                ev.stopPropagation();
+                if (ev.target.type === 'range') {
+                    if (ev.target === t._frameTime) t._frameClock.value = V().formatClock(parseFloat(t._frameTime.value));
+                    t._showPlan();
+                    t._updatePreview();
+                } else if ((ev.target.type === 'text' || ev.target.type === 'number') && ev.target !== t._frameClock) {
+                    t._showPlan();
+                }
+            });
+            for (const [selector, field] of [['button.use-start', '_start'], ['button.use-end', '_end']]) {
+                q(selector).addEventListener('click', () => {
+                    t[field].value = V().formatClock(t._sourceVideo.currentTime);
                     t._showPlan();
                 });
             }
+            t._sourceVideo.addEventListener('error', () => { t._sourceVideo.hidden = true; });
             t._convert.addEventListener('click', () => t.convert());
+            t._saveFrame.addEventListener('click', () => t.saveFrame());
+            t._makeSheet.addEventListener('click', () => t.makeSheet());
             t._cancel.addEventListener('click', () => { t._cancelled = true; });
             t._name.addEventListener('input', ev => ev.stopPropagation());
             t._download.addEventListener('click', () => t.download());
+            t._applyTool();
+        },
+        attrChanged(property, value) {
+            const t = this;
+            if (property === 'tool') {
+                t._tool = TOOLS.includes(value) ? value : 'convert';
+                t._applyTool();
+            }
         },
         disconnected() {
             this._cancelled = true;
-            if (this._outputUrl) URL.revokeObjectURL(this._outputUrl);
+            for (const url of [this._outputUrl, this._sourceUrl]) if (url) URL.revokeObjectURL(url);
+        },
+        /** Show only this tool's settings and wording. */
+        _applyTool() {
+            const t = this;
+            const tool = t._tool;
+            for (const el of t.shadowRoot ? t.shadowRoot.querySelectorAll('[data-tools]') : []) el.hidden = !el.dataset.tools.split(' ').includes(tool);
+            for (const el of t.template.querySelectorAll('[data-tools]')) el.hidden = !el.dataset.tools.split(' ').includes(tool);
+            const gif = tool === 'gif-to-video';
+            t._file.accept = gif ? '.gif,image/gif' : ACCEPT;
+            t._fileButton.textContent = gif ? 'Choose a GIF' : 'Choose a Video';
+            t._fileName.textContent = gif ? 'An animated GIF. Or drop one here.' : 'MP4, MOV, M4V, WebM, MKV, or MPEG-TS. Or drop one here.';
+            t._metadataBox.hidden = gif || tool === 'frames';
+            // Pictures and GIFs aren't videos, so these tools offer only the formats that make sense for them.
+            const allowed = { convert: null, trim: null, audio: null, compress: ['mp4', 'webm'], 'gif-to-video': ['mp4', 'webm'] }[tool];
+            const videoOnly = ['rotate', 'crop', 'speed'].includes(tool);
+            for (const option of t._format.querySelectorAll('option')) {
+                option.hidden = (allowed && !allowed.includes(option.value)) || (videoOnly && !!V0.FORMATS[option.value].audioOnly);
+            }
+            for (const group of t._format.querySelectorAll('optgroup')) group.hidden = [...group.querySelectorAll('option')].every(o => o.hidden);
+            t._showChoices();
         },
         _setStatus(text, theme = 'info') {
             const t = this;
@@ -778,164 +219,78 @@ void main() {
             t._progress.value = Math.min(done, total || 1);
             t._progressText.textContent = label || '';
         },
-        /** Read a video's header (and for WebM or MKV, where its frames are) and show what it holds. */
+        _job() {
+            const t = this;
+            t._cancelled = false;
+            t._notes = [];
+            return { cancelled: () => !!t._cancelled, progress: (done, total, label) => t._progressTo(done, total, label), notes: t._notes };
+        },
+        /** Open a video (or, for GIF to Video, a GIF) and show what it holds. */
         async load(file) {
             const t = this;
             t._cancelled = true;
             t._source = null;
+            t._gif = null;
             t._about.hidden = true;
             t._result.hidden = true;
             t._fileName.textContent = file.name;
-            t._setStatus('Reading the video...');
+            t._setStatus(t._tool === 'gif-to-video' ? 'Reading the GIF...' : 'Reading the video...');
             const run = t._run = (t._run || 0) + 1;
             try {
-                const head = new Uint8Array(await file.slice(0, 400).arrayBuffer());
-                const ts = (head[0] === 0x47 && head[188] === 0x47) || (head[4] === 0x47 && head[196] === 0x47);
-                const source = head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3
-                    ? await t._readMkv(file, run)
-                    : ts ? await t._readTs(file, run) : await t._readMp4(file);
-                if (run !== t._run || !source) return;
-                const video = source.tracks.find(tr => tr.kind === 'video');
-                const audio = source.tracks.find(tr => tr.kind === 'audio');
-                if (!video && !audio) throw 'This file has no video or audio track.';
-                Object.assign(source, { file, video, audio });
-                for (const tr of source.tracks) tr.blob = tr.blob || file;
-                t._source = source;
-                t._showSource();
+                await engine();
+                if (t._tool === 'gif-to-video') {
+                    const gif = await V().readGif(file);
+                    if (run !== t._run) return;
+                    t._gif = gif;
+                    t._showGif();
+                } else {
+                    const source = await V().readVideo(file, () => run === t._run, text => t._setStatus(text));
+                    if (run !== t._run || !source) return;
+                    if (t._tool !== 'convert' && t._tool !== 'audio' && t._tool !== 'trim' && !source.video) throw 'This file has no video to work with. Choose a video.';
+                    t._source = source;
+                    t._showSource();
+                }
                 t._setStatus('');
             } catch (ex) {
                 if (run !== t._run) return;
                 t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
             }
         },
-        async _readMp4(file) {
-            const boxes = await topBoxes(file);
-            if (!boxes.some(b => ['ftyp', 'moov', 'mdat', 'wide', 'free'].includes(b.type))) {
-                throw 'This is not a video this tool can read. Choose an MP4, MOV, M4V, WebM, MKV, or MPEG-TS file.';
-            }
-            const moovBox = boxes.find(b => b.type === 'moov');
-            if (!moovBox) throw 'This video has no movie header (moov). The file may be cut short, or still being recorded.';
-            const ftyp = boxes.find(b => b.type === 'ftyp');
-            let quicktime = !ftyp;
-            if (ftyp) quicktime = new TextDecoder().decode(new Uint8Array(await file.slice(ftyp.pos + 8, ftyp.pos + 12).arrayBuffer())) === 'qt  ';
-            const moov = new Uint8Array(await file.slice(moovBox.pos, moovBox.pos + moovBox.size).arrayBuffer());
-            const movie = JSON.parse(await webui.worker.mp4_read(moov, quicktime));
-            const moofs = boxes.filter(b => b.type === 'moof');
-            if (movie.fragmented || moofs.length) {
-                // A fragmented file: the samples are listed in moof boxes through the file. Read them all (they are
-                // small), and keep each track's sample table.
-                const all = new Uint8Array(moofs.reduce((n, b) => n + b.size, 0));
-                let at = 0;
-                for (const b of moofs) {
-                    all.set(new Uint8Array(await file.slice(b.pos, b.pos + b.size).arrayBuffer()), at);
-                    at += b.size;
-                }
-                const offsets = moofs.map(b => b.pos);
-                for (const track of movie.tracks) {
-                    if (track.kind !== 'video' && track.kind !== 'audio') continue;
-                    const samples = await webui.worker.mp4_fragment_samples(moov, quicktime, all, offsets, track.index);
-                    track.nativeSamples = samples;
-                    let bytes = 0, ticks = 0;
-                    for (let i = 0; i < samples.length; i += FIELDS) { bytes += samples[i + 1]; ticks += samples[i + 4]; }
-                    Object.assign(track, { sampleCount: samples.length / FIELDS, bytes, seconds: ticks / track.timescale, playSeconds: ticks / track.timescale });
-                }
-                movie.seconds = Math.max(movie.seconds || 0, ...movie.tracks.map(tr => tr.seconds || 0));
-                if (!movie.metadata.includes('Fragmented for streaming (rewritten as a normal file)')) movie.metadata.push('Fragmented for streaming (rewritten as a normal file)');
-            }
-            return { kind: 'mp4', format: quicktime ? 'mov' : 'mp4', label: quicktime ? 'MOV' : 'MP4', moov, quicktime, seconds: movie.seconds, metadata: movie.metadata, tracks: movie.tracks };
-        },
-        /** Feed the file to the worker's Matroska reader a chunk at a time, going where it asks. */
-        async _readMkv(file, run) {
+        _showGif() {
             const t = this;
-            await webui.worker.mkv_begin();
-            let at = 0, need = 0;
-            while (at < file.size) {
-                if (run !== t._run) return null;
-                const end = Math.min(file.size, at + Math.max(CHUNK, need));
-                const bytes = new Uint8Array(await file.slice(at, end).arrayBuffer());
-                const [next, n] = await webui.worker.mkv_feed(bytes, at);
-                if (next < 0 || (next <= at && end >= file.size)) break;
-                if (next === at && n <= end - at) throw 'The video file is damaged and could not be read.';
-                at = next;
-                need = n;
-                if (file.size > CHUNK) t._setStatus(`Reading the video... ${Math.round(Math.min(at, file.size) / file.size * 100)}%`);
-            }
-            const info = JSON.parse(await webui.worker.mkv_finish());
-            for (const track of info.tracks) {
-                if (track.kind === 'video' || track.kind === 'audio') track.frames = await webui.worker.mkv_samples(track.index);
-            }
-            const webm = info.docType === 'webm';
-            return { kind: 'mkv', format: webm ? 'webm' : 'mkv', label: webm ? 'WebM' : 'MKV', seconds: info.seconds, metadata: info.metadata, tracks: info.tracks };
-        },
-        /** Feed a transport stream to the worker a chunk at a time, keeping the frames it rebuilds in Blobs. */
-        async _readTs(file, run) {
-            const t = this;
-            await webui.worker.ts_begin();
-            const stores = new Map();
-            const lists = new Map();
-            const take = bytes => {
-                const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-                for (let at = 0; at + 30 <= bytes.length;) {
-                    const track = bytes[at], key = bytes[at + 1];
-                    const pts = view.getFloat64(at + 2, true), duration = view.getFloat64(at + 18, true);
-                    const size = view.getUint32(at + 26, true);
-                    if (!stores.has(track)) { stores.set(track, new FrameStore()); lists.set(track, []); }
-                    const offset = stores.get(track).add(bytes.slice(at + 30, at + 30 + size));
-                    lists.get(track).push(offset, size, pts, 0, duration, key);
-                    at += 30 + size;
-                }
-            };
-            let at = 0;
-            while (at < file.size) {
-                if (run !== t._run) return null;
-                const end = Math.min(file.size, at + CHUNK);
-                const out = await webui.worker.ts_feed(new Uint8Array(await file.slice(at, end).arrayBuffer()), at);
-                const next = new DataView(out.buffer, out.byteOffset, 8).getFloat64(0, true);
-                take(out.subarray(8));
-                if (next <= at) break;
-                at = next;
-                if (file.size > CHUNK) t._setStatus(`Reading the video... ${Math.round(Math.min(at, file.size) / file.size * 100)}%`);
-            }
-            take(await webui.worker.ts_finish());
-            const info = JSON.parse(await webui.worker.ts_info());
-            // Transport streams rarely start at zero, so move every track back by the earliest time.
-            let start = Infinity;
-            for (const list of lists.values()) for (let i = 2; i < list.length; i += FIELDS) start = Math.min(start, list[i]);
-            if (!Number.isFinite(start)) start = 0;
-            for (const track of info.tracks) {
-                const frames = Float64Array.from(lists.get(track.index) || []);
-                for (let i = 2; i < frames.length; i += FIELDS) frames[i] -= start;
-                track.frames = frames;
-                track.blob = stores.get(track.index).finish();
-            }
-            const seconds = Math.max(0, ...info.tracks.map(tr => tr.seconds));
-            return { kind: 'ts', format: 'mp4', label: 'MPEG-TS', seconds, metadata: info.metadata, tracks: info.tracks, skipped: info.skipped };
+            const g = t._gif;
+            t._summary.textContent = [`GIF`, V().formatBytes(g.file.size), `${g.width} × ${g.height}`, `${g.delays.length} frames`, `${g.seconds.toFixed(1)} s`].join(' · ');
+            t._format.value = ['mp4', 'webm'].includes(t.format) ? t.format : 'mp4';
+            t._name.value = g.file.name.replace(/\.[^.]+$/, '') || 'animation';
+            t._about.hidden = false;
+            t._showPlan();
         },
         _showSource() {
             const t = this;
+            const v = V();
             const { file, seconds, video, audio, metadata, format, label } = t._source;
-            const facts = [label, formatBytes(file.size), formatTime(seconds)];
+            const facts = [label, v.formatBytes(file.size), v.formatTime(seconds)];
             if (t._source.skipped && t._source.skipped.length) facts.push(`left out: ${t._source.skipped.join('; ')}`);
-            if (video) {
-                const [w, h] = video.rotation % 180 ? [video.codedHeight, video.codedWidth] : [video.codedWidth, video.codedHeight];
-                facts.push(`${w} × ${h} ${codecName(video.codecString)} video${video.rotation ? `, turned ${video.rotation}°` : ''}`);
-            }
-            if (audio) facts.push(`${channelName(audio.channels)} ${codecName(audio.codecString)} audio, ${Math.round(audio.sampleRate)} Hz`);
+            if (video) facts.push(`${video.shownWidth} × ${video.shownHeight} ${v.codecName(video.codecString)} video${video.rotation ? `, turned ${video.rotation}°` : ''}`);
+            if (audio) facts.push(`${v.channelName(audio.channels)} ${v.codecName(audio.codecString)} audio, ${Math.round(audio.sampleRate)} Hz`);
             else facts.push('no audio');
             t._summary.textContent = facts.join(' · ');
             t._metadata.replaceChildren(...(metadata.length ? metadata : ['None found']).map(item => webui.create('li', { text: item })));
-            t._format.value = format;
+            const preset = v.FORMATS[t.format] ? t.format : null;
+            let chosen = preset && !(v.FORMATS[preset].audioOnly && !audio) ? preset : format;
+            if (t._format.querySelector(`option[value="${chosen}"]`).hidden) chosen = 'mp4';
+            t._format.value = chosen;
             const short = video ? Math.min(video.codedWidth, video.codedHeight) : 0;
             const options = [webui.create('option', { value: '0', text: video ? `Original (${short}p)` : 'No video' })];
             for (const height of UPSCALE_HEIGHTS) {
                 if (video && height > short) options.push(webui.create('option', { value: `${height}`, text: `${heightName(height)} (upscale)` }));
             }
-            for (const height of HEIGHTS) {
+            for (const height of v.HEIGHTS) {
                 if (video && height < short) options.push(webui.create('option', { value: `${height}`, text: `${height}p` }));
             }
             t._resolution.replaceChildren(...options);
             t._resolution.disabled = !video;
-            const fps = video ? video.sampleCount / Math.max(0.001, video.seconds || t._source.seconds) : 0;
+            const fps = video ? video.fps : 0;
             const rates = [webui.create('option', { value: '0', text: video ? `Original (${Math.round(fps * 100) / 100} fps)` : 'No video' })];
             if (video && fps <= 60.5) rates.push(webui.create('option', { value: 'double', text: `Double (${Math.round(fps * 2)} fps)` }));
             for (const rate of FRAME_RATES) {
@@ -944,11 +299,10 @@ void main() {
             t._fps.replaceChildren(...rates);
             t._fps.disabled = !video;
             for (const option of t._format.querySelectorAll('option')) {
-                const f = FORMATS[option.value];
                 // Audio-only formats need audio. Video formats can hold audio alone too.
-                option.disabled = !!f.audioOnly && !audio;
+                option.disabled = !!v.FORMATS[option.value].audioOnly && !audio;
             }
-            const audioOptions = [webui.create('option', { value: 'keep', text: audio ? `Original (${channelName(audio.channels)})` : 'No audio' })];
+            const audioOptions = [webui.create('option', { value: 'keep', text: audio ? `Original (${v.channelName(audio.channels)})` : 'No audio' })];
             if (audio) {
                 if (audio.channels !== 2) audioOptions.push(webui.create('option', { value: '2', text: 'Stereo' }));
                 if (audio.channels !== 1) audioOptions.push(webui.create('option', { value: '1', text: 'Mono' }));
@@ -956,653 +310,492 @@ void main() {
             }
             t._audio.replaceChildren(...audioOptions);
             t._audio.disabled = !audio;
+            for (const option of t._soundtrack.querySelectorAll('option')) option.disabled = option.value !== 'replace' && !audio;
+            t._soundtrack.value = audio ? 'keep' : 'replace';
+            // Times: the whole video to start with; a GIF starts with its first five seconds.
+            t._start.value = v.formatClock(0);
+            t._end.value = v.formatClock(t._tool === 'gif' ? Math.min(seconds, 5) : seconds);
+            if (video) {
+                t._frameTime.max = `${Math.max(0, seconds - 0.001)}`;
+                t._frameTime.step = `${1 / Math.max(1, Math.round(video.fps || 30))}`;
+                t._frameTime.value = '0';
+                t._frameClock.value = v.formatClock(0);
+                const widths = [240, 320, 480, 640, 800].filter(w => w < video.shownWidth);
+                t._gifWidth.replaceChildren(...widths.map(w => webui.create('option', { value: `${w}`, text: `${w} pixels wide` })), webui.create('option', { value: '0', text: `Original (${video.shownWidth} wide)` }));
+                t._gifWidth.value = widths.includes(480) ? '480' : widths.length ? `${widths[widths.length - 1]}` : '0';
+                for (const option of t._gifFps.querySelectorAll('option')) option.disabled = parseInt(option.value) > Math.round(video.fps || 30);
+                if (t._gifFps.selectedOptions[0] && t._gifFps.selectedOptions[0].disabled) t._gifFps.value = [...t._gifFps.options].reverse().find(o => !o.disabled).value;
+            }
+            // A player for picking times, where this browser can play the file.
+            if (t._sourceUrl) URL.revokeObjectURL(t._sourceUrl);
+            t._sourceUrl = null;
+            if (['trim', 'gif'].includes(t._tool)) {
+                t._sourceUrl = URL.createObjectURL(file);
+                t._sourceVideo.hidden = false;
+                t._sourceVideo.src = t._sourceUrl;
+            }
             t._name.value = file.name.replace(/\.[^.]+$/, '') || 'video';
             t._about.hidden = false;
             t._showPlan();
+            t._updatePreview();
+        },
+        /** The chosen part of the video, in microseconds, or a message saying what is wrong with it. */
+        _range() {
+            const t = this;
+            const v = V();
+            const length = t._source.seconds;
+            const start = v.parseClock(t._start.value), end = v.parseClock(t._end.value);
+            if (!Number.isFinite(start) || !Number.isFinite(end)) return { error: 'Type the start and end as minutes and seconds, such as 1:05.5.' };
+            if (start >= length) return { error: `The start is after the end of the video (${v.formatClock(length)}).` };
+            if (end <= start) return { error: 'The end must come after the start.' };
+            return { start: Math.round(start * 1e6), end: Math.round(Math.min(end, length) * 1e6) };
+        },
+        /** The new picture's geometry for Crop and for Rotate when it re-encodes: see placer in the engine. */
+        _geometry() {
+            const t = this;
+            const video = t._source.video;
+            const base = video.rotation || 0;
+            if (t._tool === 'rotate') {
+                const turn = (base + parseInt(t._turn.value)) % 360;
+                const flip = t._flip.value;
+                const [w, h] = turn % 180 ? [video.codedHeight, video.codedWidth] : [video.codedWidth, video.codedHeight];
+                return { turn, flipH: flip === 'h', flipV: flip === 'v', width: V().even(w), height: V().even(h) };
+            }
+            const sw = video.shownWidth, sh = video.shownHeight;
+            const fill = t._fill.value;
+            const zoom = parseFloat(t._zoom.value) || 1;
+            const aspect = ASPECTS[t._aspect.value] || sw / sh;
+            // What part of the picture is kept: the biggest rectangle of the new shape (or, when fitting, the
+            // picture's own shape), made smaller by the zoom, and moved by the position sliders.
+            const shape = fill === 'crop' ? aspect : sw / sh;
+            let cw = sw, ch = sw / shape;
+            if (ch > sh) { ch = sh; cw = sh * shape; }
+            cw /= zoom;
+            ch /= zoom;
+            const x = (sw - cw) * (parseFloat(t._posX.value) / 100), y = (sh - ch) * (parseFloat(t._posY.value) / 100);
+            let width, height;
+            if (fill === 'crop') {
+                width = cw;
+                height = ch;
+            } else {
+                // Fitted pictures keep the video's short side, so a 1920 × 1080 video becomes 1080 × 1920 when made
+                // upright.
+                const short = Math.min(sw, sh);
+                [width, height] = aspect >= 1 ? [short * aspect, short] : [short, short / aspect];
+            }
+            return { turn: base, fill, crop: { x, y, w: cw, h: ch }, width: V().even(width), height: V().even(height) };
         },
         /**
-         * What happens to each track for the chosen settings: copied, re-encoded (and why), or left out.
-         * A track is re-encoded when its size or channels change, or when the new format can't hold its codec.
+         * What happens to each track for the chosen settings, and how to say so. Tracks whose settings stay the same,
+         * and that the new format can hold, are copied without any loss.
          */
         _decide() {
             const t = this;
+            const v = V();
+            const tool = t._tool;
+            if (tool === 'gif-to-video') {
+                const g = t._gif;
+                const format = t._format.value === 'webm' ? 'webm' : 'mp4';
+                const loops = parseInt(t._loops.value) || 1;
+                const text = `This will make a ${v.even(g.width)} × ${v.even(g.height)} ${format === 'webm' ? 'WebM (VP9)' : 'MP4 (H.264)'} video of the GIF${loops > 1 ? `, played ${loops} times` : ''}. Videos are usually far smaller than GIFs, and play everywhere.`;
+                return { plan: { format, gif: { format, loops, background: t._background.value } }, button: 'Make Video', text };
+            }
             const s = t._source;
-            const format = FORMATS[t._format.value] ? t._format.value : s.format;
-            const audioOnly = !!FORMATS[format].audioOnly;
-            const height = s.video && !audioOnly ? parseInt(t._resolution.value) || 0 : 0;
-            const fps = s.video && !audioOnly ? parseFloat(t._fps.value) || 0 : 0;
-            const double = !!s.video && !audioOnly && t._fps.value === 'double';
-            const channels = !s.audio || t._audio.value === 'keep' ? 0 : t._audio.value === 'none' ? -1 : parseInt(t._audio.value);
+            const format = v.FORMATS[t._format.value] ? t._format.value : s.format;
+            const audioOnly = !!v.FORMATS[format].audioOnly;
             // MP4 and MOV copy any track of another MP4 or MOV exactly, sample tables and all.
             const native = s.kind === 'mp4' && (format === 'mp4' || format === 'mov' || format === 'm4a');
-            const holds = (kind, track) => native || HOLDS[format][kind].includes(family(track.codecString));
+            const holds = (kind, track) => native || v.HOLDS[format][kind].includes(v.family(track.codecString));
+            const videoAs = format === 'webm' ? 'vp9' : 'h264';
+            const audioAs = format === 'webm' || format === 'weba' ? ['opus'] : ['mp4a.40.2', 'opus'];
+            const asName = kind => kind === 'vp9' ? 'VP9' : 'H.264';
             const plan = { format, audioOnly, video: null, audio: null };
-            if (s.video && !audioOnly) {
-                const encodeAs = format === 'webm' ? 'vp9' : 'h264';
-                const upscale = height > Math.min(s.video.codedWidth, s.video.codedHeight);
-                if (height || fps || double) plan.video = { action: 'encode', height, fps, double, upscale, encodeAs };
-                else if (!holds('video', s.video)) plan.video = { action: 'encode', height: 0, encodeAs, reason: `${FORMATS[format].label} can't hold ${codecName(s.video.codecString)} video` };
-                else plan.video = { action: 'copy' };
+            const steps = [];
+            const reasons = [];
+            const notes = [];
+            let error = '';
+            let button = 'Convert';
+            // The audio, kept as it is where the format can hold it.
+            const keepAudio = (extra = {}) => {
+                if (!s.audio) return;
+                if (format === 'wav') {
+                    plan.audio = { action: 'pcm', channels: s.audio.channels, ...extra };
+                    steps.push(`decode the audio to uncompressed WAV (${v.channelName(s.audio.channels)})`);
+                } else if (Object.keys(extra).length) {
+                    plan.audio = { action: 'encode', channels: Math.min(2, s.audio.channels || 2), encodeAs: audioAs, ...extra };
+                } else if (!holds('audio', s.audio)) {
+                    plan.audio = { action: 'encode', channels: Math.min(2, s.audio.channels || 2), encodeAs: audioAs };
+                    steps.push(`re-encode the audio as ${audioAs[0] === 'opus' ? 'Opus' : 'AAC or Opus'}`);
+                    reasons.push(`${v.FORMATS[format].label} can't hold ${v.codecName(s.audio.codecString)} audio`);
+                } else plan.audio = { action: 'copy' };
+            };
+            const keepVideo = () => {
+                if (!s.video || audioOnly) return;
+                if (holds('video', s.video)) plan.video = { action: 'copy' };
+                else {
+                    plan.video = { action: 'encode', encodeAs: videoAs };
+                    steps.push(`re-encode the video as ${asName(videoAs)}`);
+                    reasons.push(`${v.FORMATS[format].label} can't hold ${v.codecName(s.video.codecString)} video`);
+                }
+            };
+            switch (tool) {
+                case 'convert': {
+                    const height = s.video && !audioOnly ? parseInt(t._resolution.value) || 0 : 0;
+                    const fps = s.video && !audioOnly ? parseFloat(t._fps.value) || 0 : 0;
+                    const double = !!s.video && !audioOnly && t._fps.value === 'double';
+                    const channels = !s.audio || t._audio.value === 'keep' ? 0 : t._audio.value === 'none' ? -1 : parseInt(t._audio.value);
+                    if (s.video && !audioOnly) {
+                        const upscale = height > Math.min(s.video.codedWidth, s.video.codedHeight);
+                        if (height || fps || double) {
+                            plan.video = { action: 'encode', height, fps, double, upscale, encodeAs: videoAs };
+                            const at = [
+                                height ? (upscale ? `${heightName(height)} (upscaled)` : `${height}p`) : '',
+                                fps ? `${fps} fps` : double ? `${Math.round(s.video.fps * 2)} fps (twice the frames, made by motion interpolation)` : '',
+                            ].filter(Boolean).join(' and ');
+                            steps.push(`re-encode the video at ${at} (${asName(videoAs)})`);
+                        } else keepVideo();
+                    }
+                    if (audioOnly) {
+                        if (!s.audio) return { error: 'This video has no audio to save.' };
+                        if (s.video) steps.push('leave out the video');
+                    }
+                    if (s.audio && channels >= 0) {
+                        if (format === 'wav') {
+                            plan.audio = { action: 'pcm', channels: channels || s.audio.channels };
+                            steps.push(`decode the audio to uncompressed WAV (${v.channelName(plan.audio.channels)})`);
+                        } else if (channels) {
+                            plan.audio = { action: 'encode', channels, encodeAs: audioAs };
+                            steps.push(`mix the audio to ${v.channelName(channels)}`);
+                        } else keepAudio();
+                    }
+                    if (s.audio && !plan.audio && !audioOnly) steps.push('remove the audio');
+                    break;
+                }
+                case 'trim': {
+                    const range = t._range();
+                    if (range.error) return { error: range.error };
+                    plan.range = range;
+                    const exact = t._cutMode.value === 'exact';
+                    const length = v.formatClock((range.end - range.start) / 1e6);
+                    if (s.video && !audioOnly) {
+                        if (!exact && holds('video', s.video)) {
+                            plan.video = { action: 'copy' };
+                            plan.fast = true;
+                            const key = v.keyFrameBefore(s, range.start);
+                            const mp4 = ['mp4', 'mov'].includes(format);
+                            steps.push(`keep ${v.formatClock(range.start / 1e6)} to ${v.formatClock(range.end / 1e6)} (${length}) without re-encoding`);
+                            if (key < range.start - 1000 && !mp4) notes.push(`${v.FORMATS[format].label} has no way to start between key frames, so it will start at ${v.formatClock(key / 1e6)}, the key frame just before. Choose MP4 or MOV, or an exact cut, to start exactly there.`);
+                            if (key < range.start - 1000 && mp4) notes.push(`The cut is copied from the key frame at ${v.formatClock(key / 1e6)} and starts playing exactly at ${v.formatClock(range.start / 1e6)}.`);
+                        } else {
+                            plan.video = { action: 'encode', encodeAs: videoAs };
+                            steps.push(`keep ${v.formatClock(range.start / 1e6)} to ${v.formatClock(range.end / 1e6)} (${length}), re-encoding the video as ${asName(videoAs)} so it starts exactly there`);
+                            if (!exact) reasons.push(`${v.FORMATS[format].label} can't hold ${v.codecName(s.video.codecString)} video`);
+                        }
+                    } else steps.push(`keep ${v.formatClock(range.start / 1e6)} to ${v.formatClock(range.end / 1e6)} (${length}) of the audio`);
+                    if (audioOnly && !s.audio) return { error: 'This video has no audio to save.' };
+                    keepAudio();
+                    button = 'Trim';
+                    break;
+                }
+                case 'rotate': {
+                    const turn = parseInt(t._turn.value);
+                    const flip = t._flip.value;
+                    if (!turn && flip === 'none') return { error: 'Choose a way to turn or flip the video.' };
+                    const lossless = t._turnMethod.value === 'lossless' && flip === 'none' && holds('video', s.video);
+                    const what = [turn ? `turn the video ${turn === 90 ? '90° right' : turn === 180 ? 'upside down' : '90° left'}` : '', flip !== 'none' ? `flip it ${flip === 'h' ? 'left to right' : 'upside down'}` : ''].filter(Boolean).join(' and ');
+                    if (lossless) {
+                        plan.video = { action: 'copy', turn };
+                        steps.push(`${what} by changing how players turn it, without re-encoding`);
+                    } else {
+                        plan.video = { action: 'encode', encodeAs: videoAs, geometry: t._geometry() };
+                        steps.push(`${what}, re-encoding the video as ${asName(videoAs)}`);
+                        if (flip !== 'none' && t._turnMethod.value === 'lossless') notes.push('Flipping changes the picture itself, so the video is re-encoded.');
+                    }
+                    keepAudio();
+                    button = 'Rotate';
+                    break;
+                }
+                case 'crop': {
+                    const g = t._geometry();
+                    plan.video = { action: 'encode', encodeAs: videoAs, geometry: g };
+                    const fill = { crop: 'cropped to fill it', bars: 'fitted inside, with black bars', blur: 'fitted inside, over a blurred copy' }[g.fill];
+                    steps.push(`make the picture ${g.width} × ${g.height}, ${fill}, re-encoding the video as ${asName(videoAs)}`);
+                    keepAudio();
+                    button = 'Crop';
+                    break;
+                }
+                case 'speed': {
+                    const speed = parseFloat(t._speed.value);
+                    const reverse = t._reverse.checked;
+                    if (speed === 1 && !reverse) return { error: 'Choose a new speed, or reverse the video.' };
+                    const smooth = speed < 1 && t._smooth.checked;
+                    plan.video = { action: 'encode', encodeAs: videoAs, speed, reverse, double: smooth };
+                    const what = [speed !== 1 ? `play ${speed > 1 ? `${speed}× as fast` : `at ${speed}× speed`}` : '', reverse ? 'backwards' : ''].filter(Boolean).join(', ');
+                    steps.push(`re-encode the video to ${what}${smooth ? ', with in-between frames made by motion interpolation for smooth slow motion' : ''}`);
+                    if (s.audio) {
+                        if (speed >= 0.25 && speed <= 4) {
+                            keepAudio({ speed, reverse, keepPitch: t._keepPitch.checked });
+                            if (format !== 'wav') steps.push(`change the audio to match${speed !== 1 ? (t._keepPitch.checked ? ', keeping its pitch' : ', changing its pitch') : ''}`);
+                        } else {
+                            notes.push(`Sound at ${speed}× speed isn't useful, so the audio is removed.`);
+                            steps.push('remove the audio');
+                        }
+                    }
+                    button = 'Change Speed';
+                    break;
+                }
+                case 'audio': {
+                    const gainDb = parseFloat(t._volume.value) || 0;
+                    const normalize = parseFloat(t._loudness.value) || 0;
+                    const soundtrack = t._soundtrack.value;
+                    keepVideo();
+                    if (soundtrack === 'remove') {
+                        steps.push('remove the audio');
+                    } else if (soundtrack === 'replace') {
+                        const music = t._musicFile.files && t._musicFile.files[0];
+                        if (!music) return { error: 'Choose an audio file for the new soundtrack.' };
+                        plan.audio = { action: format === 'wav' ? 'pcm' : 'encode', channels: 2, encodeAs: audioAs, gainDb, normalize, music, loop: t._loopMusic.checked, fadeOut: true };
+                        steps.push(`replace the audio with ${music.name}${t._loopMusic.checked ? ', repeated to fill the video' : ''}, faded out at the end`);
+                    } else {
+                        if (!s.audio) return { error: 'This video has no audio. Choose a new soundtrack for it.' };
+                        if (!gainDb && !normalize) return { error: 'Choose a change to the volume or loudness.' };
+                        keepAudio({ gainDb, normalize });
+                        steps.push(normalize ? `bring the audio to ${normalize} LUFS${gainDb ? `, then ${gainDb > 0 ? 'up' : 'down'} ${Math.abs(gainDb)} dB` : ''}` : `turn the audio ${gainDb > 0 ? 'up' : 'down'} ${Math.abs(gainDb)} dB`);
+                        steps.push(`re-encode it as ${format === 'wav' ? 'WAV' : audioAs[0] === 'opus' ? 'Opus' : 'AAC or Opus'}`);
+                    }
+                    if (plan.video && plan.video.action === 'copy') notes.push('The video is copied without any loss.');
+                    button = 'Change Audio';
+                    break;
+                }
+                case 'compress': {
+                    const mb = t._target.value === 'custom' ? parseFloat(t._targetMb.value) : parseFloat(t._target.value);
+                    if (!(mb > 0)) return { error: 'Type a size in MB.' };
+                    const bytes = Math.round(mb * 1e6);
+                    if (bytes >= s.file.size) return { error: `The video is already ${v.formatBytes(s.file.size)}, smaller than ${mb} MB.` };
+                    const size = v.sizeFor(s, bytes);
+                    if (!size) {
+                        const least = Math.ceil((s.seconds * (40e3 + (s.audio ? 48000 : 0)) / 8 + 20000) / 1048576 * 10) / 10;
+                        return { error: `This video is too long to fit in ${mb} MB and still be watchable. It needs at least ${least} MB.` };
+                    }
+                    plan.bytes = bytes;
+                    plan.video = { action: 'encode', encodeAs: videoAs, height: size.height, fps: size.fps, bitrate: size.videoRate };
+                    if (s.audio) plan.audio = { action: 'encode', channels: Math.min(2, s.audio.channels || 2), encodeAs: audioAs, bitrate: size.audioRate };
+                    const short = Math.min(s.video.codedWidth, s.video.codedHeight);
+                    steps.push(`re-encode the video at ${size.height || short}p${size.fps ? ` and ${size.fps} fps` : ''}, about ${Math.round(size.videoRate / 1000)} kbit/s (${asName(videoAs)})`);
+                    if (s.audio) steps.push(`re-encode the audio at ${Math.round(size.audioRate / 1000)} kbit/s`);
+                    notes.push(`The new file should be under ${mb} MB. If it comes out larger, it is made again, a little smaller.`);
+                    button = 'Compress';
+                    break;
+                }
+                case 'gif': {
+                    const range = t._range();
+                    if (range.error) return { error: range.error };
+                    const seconds = (range.end - range.start) / 1e6;
+                    const fps = parseInt(t._gifFps.value);
+                    if (seconds * fps > 1500) return { error: `That's ${Math.round(seconds * fps)} frames. Choose a part of ${Math.floor(1500 / fps)} seconds or less, or fewer frames a second.` };
+                    const width = parseInt(t._gifWidth.value) || s.video.shownWidth;
+                    const height = Math.round(width * s.video.shownHeight / s.video.shownWidth);
+                    const webp = t._gifFormat.value === 'webp';
+                    plan.animation = { range, fps, width, format: webp ? 'webp' : 'gif', loops: 0 };
+                    steps.push(`make a ${width} × ${height} animated ${webp ? 'WebP' : 'GIF'} of ${v.formatClock(range.start / 1e6)} to ${v.formatClock(range.end / 1e6)}, at ${fps} frames a second, without sound`);
+                    button = webp ? 'Make WebP' : 'Make GIF';
+                    return { plan, button, text: `This will ${steps.join(', ')}.` };
+                }
+                default:
+                    return { error: '' };
             }
-            if (s.audio && channels >= 0) {
-                const encodeAs = format === 'webm' || format === 'weba' ? ['opus'] : ['mp4a.40.2', 'opus'];
-                if (format === 'wav') plan.audio = { action: 'pcm', channels: channels || s.audio.channels };
-                else if (channels) plan.audio = { action: 'encode', channels, encodeAs };
-                else if (!holds('audio', s.audio)) plan.audio = { action: 'encode', channels: Math.min(2, s.audio.channels || 2), encodeAs, reason: `${FORMATS[format].label} can't hold ${codecName(s.audio.codecString)} audio` };
-                else plan.audio = { action: 'copy' };
+            if (plan.format !== s.format || s.kind === 'ts') steps.push(`save it as ${v.FORMATS[plan.format].label}`);
+            if (error) return { error };
+            if (tool === 'convert' && !steps.length) {
+                return { plan, button: 'Remove Metadata', text: 'Only the metadata will be removed. The video and audio are copied as they are, without any loss.' };
             }
-            return plan;
+            const text = `This will ${steps.join(', ')}, and remove the metadata.${reasons.length ? ` ${reasons.join('. ')}.` : ''}${notes.length ? ` ${notes.join(' ')}` : ''} Anything not re-encoded is copied without any loss.`;
+            return { plan, button, text };
+        },
+        /** Settings that only matter for one choice show only with it. */
+        _showChoices() {
+            const t = this;
+            const on = (el, show) => { el.closest('label').hidden = !show || !el.closest('label').dataset.tools.split(' ').includes(t._tool); };
+            on(t._musicFile, t._soundtrack.value === 'replace');
+            on(t._loopMusic, t._soundtrack.value === 'replace');
+            on(t._targetMb, t._target.value === 'custom');
+            on(t._smooth, parseFloat(t._speed.value) < 1);
+            on(t._keepPitch, !t._source || !!t._source.audio);
         },
         _showPlan() {
             const t = this;
-            if (!t._source) return;
-            const plan = t._decide();
-            const steps = [];
-            const reasons = [];
-            const v = plan.video, a = plan.audio;
-            if (v && v.action === 'encode') {
-                const as = v.encodeAs === 'vp9' ? 'VP9' : 'H.264';
-                const fps = t._source.video.sampleCount / Math.max(0.001, t._source.video.seconds || t._source.seconds);
-                const at = [
-                    v.height ? (v.upscale ? `${heightName(v.height)} (upscaled)` : `${v.height}p`) : '',
-                    v.fps ? `${v.fps} fps` : v.double ? `${Math.round(fps * 2)} fps (twice the frames, made by motion interpolation)` : '',
-                ].filter(Boolean).join(' and ');
-                steps.push(at ? `re-encode the video at ${at} (${as})` : `re-encode the video as ${as}`);
-                if (v.reason) reasons.push(v.reason);
+            t._showChoices();
+            if (!t._source && !t._gif) return;
+            if (t._tool === 'frames') {
+                t._plan.textContent = 'Pick a moment with the slider or type its time, then save that frame, or a contact sheet of pictures from all through the video.';
+                return;
             }
-            if (plan.audioOnly) {
-                if (!t._source.audio) {
-                    t._plan.textContent = 'This video has no audio to save.';
-                    t._convert.disabled = true;
-                    return;
-                }
-                if (t._source.video) steps.push('leave out the video');
-            }
-            t._convert.disabled = false;
-            if (a && a.action === 'pcm') steps.push(`decode the audio to uncompressed WAV (${channelName(a.channels)})`);
-            if (a && a.action === 'encode') {
-                steps.push(a.reason ? `re-encode the audio as ${a.encodeAs[0] === 'opus' ? 'Opus' : 'AAC or Opus'}` : `mix the audio to ${channelName(a.channels)}`);
-                if (a.reason) reasons.push(a.reason);
-            }
-            if (t._source.audio && !a && !plan.audioOnly) steps.push('remove the audio');
-            if (plan.format !== t._source.format || t._source.kind === 'ts') steps.push(`save it as ${FORMATS[plan.format].label}`);
-            t._plan.textContent = steps.length
-                ? `This will ${steps.join(', ')}, and remove the metadata.${reasons.length ? ` ${reasons.join('. ')}.` : ''} Anything not re-encoded is copied without any loss.`
-                : 'Only the metadata will be removed. The video and audio are copied as they are, without any loss.';
-            t._convert.textContent = steps.length ? 'Convert' : 'Remove Metadata';
+            const decided = t._decide();
+            t._decided = decided;
+            t._plan.textContent = decided.error || decided.text;
+            t._convert.disabled = !!decided.error;
+            if (decided.button) t._convert.textContent = decided.button;
         },
-        /** Convert with the chosen settings, then show the result. */
-        async convert() {
+        /** Redraw the picture preview: the chosen frame (Frames), or the new picture's shape (Crop). */
+        async _updatePreview() {
             const t = this;
-            if (!t._source || t._busy) return;
-            const source = t._source;
-            const plan = t._decide();
+            const crop = t._tool === 'crop', frames = t._tool === 'frames';
+            t._previewBox.hidden = !(crop || frames) || !t._source || !t._source.video;
+            if (t._previewBox.hidden) return;
+            const v = V();
+            const time = frames ? Math.round(parseFloat(t._frameTime.value) * 1e6) : Math.round(t._source.seconds * 5e5);
+            // One preview at a time; the latest request wins.
+            const ask = t._previewAsk = (t._previewAsk || 0) + 1;
+            await t._previewBusy;
+            if (ask !== t._previewAsk) return;
+            t._previewBusy = (async () => {
+                try {
+                    if (!t._shot || t._shot.time !== time) {
+                        const [shot] = await v.grabFrames(t._source, [time], { cancelled: () => ask !== t._previewAsk, progress() { }, notes: [] }, { maxSide: 960 });
+                        t._shot = { time, canvas: shot.canvas, at: shot.time };
+                    }
+                    if (ask !== t._previewAsk) return;
+                    const shot = t._shot.canvas;
+                    let picture = shot;
+                    if (crop) {
+                        const g = t._geometry();
+                        const s = shot.width / t._source.video.shownWidth;
+                        const size = Math.min(1, 720 / Math.max(g.width, g.height));
+                        picture = v.placer({ ...g, turn: 0, width: Math.max(2, Math.round(g.width * size)), height: Math.max(2, Math.round(g.height * size)), crop: { x: g.crop.x * s, y: g.crop.y * s, w: g.crop.w * s, h: g.crop.h * s } }, shot.width, shot.height)(shot);
+                    }
+                    const c = t._previewCanvas;
+                    c.width = picture.width;
+                    c.height = picture.height;
+                    c.getContext('2d').drawImage(picture, 0, 0);
+                    if (frames) t._frameClock.value = v.formatClock(t._shot.at / 1e6);
+                } catch (ex) {
+                    if (ask === t._previewAsk && ex !== v.cancelledError) t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
+                }
+            })();
+            await t._previewBusy;
+        },
+        async _work(label, task) {
+            const t = this;
+            if (t._busy) return;
             t._busy = true;
-            t._cancelled = false;
-            t._convert.disabled = true;
+            const job = t._job();
+            for (const b of [t._convert, t._saveFrame, t._makeSheet]) b.disabled = true;
             t._result.hidden = true;
             t._progressBox.hidden = false;
-            t._progressTo(0, 1, '');
+            t._progressTo(0, 1, label);
             t._setStatus('');
-            t._notes = [];
             const started = performance.now();
-            if (source.skipped && source.skipped.length) t._notes.push(...source.skipped.map(x => `Left out: ${x}.`));
             try {
-                const tracks = [];
-                if (plan.video) tracks.push(plan.video.action === 'copy' ? await t._copyTrack(source, source.video) : await t._encodeVideo(source, plan.video));
-                if (plan.audio && plan.audio.action === 'pcm') {
-                    const blob = await t._buildWav(source, plan.audio);
-                    t._show(blob, plan.format, performance.now() - started);
-                    return;
-                }
-                if (plan.audio) tracks.push(plan.audio.action === 'copy' ? await t._copyTrack(source, source.audio) : await t._encodeAudio(source, plan.audio));
-                if (t._cancelled) throw 'Cancelled.';
-                const blob = ['mp4', 'mov', 'm4a'].includes(plan.format)
-                    ? await t._buildMp4(source, tracks, plan.format === 'mov' ? 'mov' : plan.format === 'm4a' ? 'm4a' : 'mp4')
-                    : await t._buildMkv(source, tracks, plan.format === 'webm' || plan.format === 'weba');
-                t._show(blob, plan.format, performance.now() - started);
+                const { blob, kind, ext, name } = await task(job);
+                t._show(blob, kind, ext, name, performance.now() - started);
             } catch (ex) {
-                t._setStatus(`${ex && ex.message ? ex.message : ex}`, ex === 'Cancelled.' ? 'info' : 'danger');
+                t._setStatus(`${ex && ex.message ? ex.message : ex}`, ex === V().cancelledError ? 'info' : 'danger');
             } finally {
                 t._busy = false;
-                t._convert.disabled = false;
+                for (const b of [t._convert, t._saveFrame, t._makeSheet]) b.disabled = false;
                 t._progressBox.hidden = true;
+                if (t._decided && t._decided.error) t._convert.disabled = true;
             }
         },
-        /** A source track's frames by presentation time in microseconds, from either kind of file. */
-        async _framesOf(source, track) {
-            if (track.frames) return track.frames;
-            const ts = track.timescale;
-            const settings = JSON.parse(await webui.worker.mp4_track_settings(source.moov, source.quicktime, track.index));
-            const native = track.nativeSamples || await webui.worker.mp4_samples(source.moov, source.quicktime, track.index);
-            // Presentation starts where the edit list says, such as after AAC's priming samples.
-            const edit = (settings.edits || []).find(e => e[1] >= 0);
-            const shift = edit ? edit[1] : 0;
-            const frames = new Float64Array(native.length);
-            for (let i = 0; i < native.length; i += FIELDS) {
-                frames.set([native[i], native[i + 1], (native[i + 2] + native[i + 3] - shift) * 1e6 / ts, 0, native[i + 4] * 1e6 / ts, native[i + 5]], i);
-            }
-            track.frames = frames;
-            return frames;
-        },
-        /** A track copied as it is. MP4 to MP4 or MOV keeps the original sample tables exactly. */
-        async _copyTrack(source, track) {
-            const out = {
-                video: track.kind === 'video',
-                codec: track.codecString,
-                description: new Uint8Array(track.description || []),
-                width: track.codedWidth,
-                height: track.codedHeight,
-                displayWidth: track.width,
-                displayHeight: track.height,
-                rotation: track.rotation || 0,
-                sampleRate: track.sampleRate,
-                channels: track.channels,
-                language: track.language || 'und',
-                playSeconds: track.playSeconds || track.seconds,
-                codecDelayUs: track.codecDelayUs || 0,
-                frames: await this._framesOf(source, track),
-                blob: track.blob || source.file,
-            };
-            if (source.kind === 'mp4') {
-                out.native = {
-                    settings: JSON.parse(await webui.worker.mp4_track_settings(source.moov, source.quicktime, track.index)),
-                    entry: await webui.worker.mp4_track_entry(source.moov, source.quicktime, track.index),
-                    samples: track.nativeSamples || await webui.worker.mp4_samples(source.moov, source.quicktime, track.index),
-                };
-            }
-            return out;
-        },
-        /** Decode the video, scale each frame when asked, and encode it as H.264 or VP9. */
-        async _encodeVideo(source, plan) {
+        /** Make the new file with the chosen settings, then show it. */
+        async convert() {
             const t = this;
-            const track = source.video;
-            if (typeof VideoDecoder === 'undefined' || typeof VideoEncoder === 'undefined') {
-                throw noCodecs('re-encode video');
-            }
-            const decoderConfig = { codec: track.codecString, codedWidth: track.codedWidth, codedHeight: track.codedHeight };
-            if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
-            const supported = track.codecString && await VideoDecoder.isConfigSupported(decoderConfig).then(r => r.supported, () => false);
-            if (!supported) {
-                throw `This browser can't decode ${codecName(track.codecString)} video, so it can't re-encode it. Keep the original resolution and choose a format that can hold ${codecName(track.codecString)}, such as MKV, to remove the metadata only, or try another browser.`;
-            }
-            // Frames of a full-range H.264 stream are read again with the right colours (see fullRangeColors).
-            const avc = family(track.codecString) === 'avc1' || family(track.codecString) === 'avc3';
-            const colors = avc && decoderConfig.description ? await webui.worker.h264_colors(decoderConfig.description) : '';
-            const fixColors = fullRangeColors(colors ? JSON.parse(colors) : null, track.codedHeight);
-            const frames = await t._framesOf(source, track);
-            const count = frames.length / FIELDS;
-            const scale = plan.height ? plan.height / Math.min(track.codedWidth, track.codedHeight) : 1;
-            const width = even(track.codedWidth * scale), height = even(track.codedHeight * scale);
-            const seconds = Math.max(0.001, track.seconds || source.seconds);
-            const sourceRate = count / seconds;
-            const framerate = plan.fps || (plan.double ? sourceRate * 2 : sourceRate);
-            const interval = plan.fps ? 1e6 / plan.fps : 0;
-            let nextTime = null;
-            const sourceBitrate = track.bytes * 8 / seconds;
-            // A different codec or size gets the bits the original spent on the same picture area and frame rate,
-            // plus a little.
-            const config = await videoConfig(plan.encodeAs, width, height, framerate, sourceBitrate * scale * scale * (framerate / sourceRate) * 1.2);
-            if (!config) throw `This browser can't encode ${plan.encodeAs === 'vp9' ? 'VP9' : 'H.264'} video at ${width} × ${height} and ${Math.round(framerate)} fps.`;
-            // Upscaling and in-between frames run on the GPU. Smaller sizes are scaled by the browser.
-            let gpu = null;
-            if (plan.upscale || plan.double) {
-                try {
-                    gpu = new FrameGpu(track.codedWidth, track.codedHeight, width, height, !!plan.double);
-                } catch (ex) {
-                    if (plan.double) throw `Doubling the frame rate needs WebGL2 graphics, which this browser or device can't give: ${ex.message || ex}.`;
-                    t._notes.push('This browser can\'t give WebGL2 graphics, so the video was upscaled without sharpening.');
+            if ((!t._source && !t._gif) || t._busy) return;
+            const decided = t._decide();
+            if (decided.error) return t._setStatus(decided.error, 'danger');
+            const v = V();
+            const { plan } = decided;
+            const tool = t._tool;
+            await t._work('', async job => {
+                if (tool === 'gif-to-video') {
+                    const blob = await v.gifToVideo(t._gif, plan.gif, job);
+                    return { blob, kind: 'video', ext: v.FORMATS[plan.format].ext };
                 }
-            }
-            const canvas = gpu ? null : new OffscreenCanvas(width, height);
-            const context = canvas && canvas.getContext('2d');
-            if (context) context.imageSmoothingQuality = 'high';
-            let previous = null;
-            const frameLength = 1e6 / sourceRate;
-            const emit = (picture, timestamp, duration) => {
-                const scaled = new VideoFrame(picture, { timestamp: Math.round(timestamp), duration: Math.round(duration) || undefined });
-                encoder.encode(scaled, { keyFrame: kept % gop === 0 });
-                scaled.close();
-                kept++;
-            };
-            const store = new FrameStore();
-            const list = [];
-            let description = null, firstKey = null;
-            let failure = null;
-            let done = 0, kept = 0;
-            const gop = Math.max(1, Math.round(framerate * 2));
-            const encoder = new VideoEncoder({
-                output: (chunk, meta) => {
-                    if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
-                    const data = new Uint8Array(chunk.byteLength);
-                    chunk.copyTo(data);
-                    if (!firstKey && chunk.type === 'key') firstKey = data;
-                    list.push(store.add(data), data.length, chunk.timestamp, 0, chunk.duration || 0, chunk.type === 'key' ? 1 : 0);
-                },
-                error: e => { failure = failure || e; },
+                if (tool === 'gif') {
+                    const blob = await v.makeAnimation(t._source, plan.animation, job);
+                    return { blob, kind: 'image', ext: plan.animation.format };
+                }
+                const source = t._source;
+                if (plan.audio && plan.audio.music) plan.audio.replace = await v.decodeAudioFile(plan.audio.music, plan.audio.channels);
+                let blob = await v.convert(source, plan, job);
+                // A set size: made again, a little smaller each time, until it fits.
+                for (let tries = 0; plan.bytes && blob.size > plan.bytes && tries < 2; tries++) {
+                    const shrink = plan.bytes / blob.size * 0.94;
+                    plan.video.bitrate *= shrink;
+                    if (plan.audio && plan.audio.bitrate > 32000) plan.audio.bitrate = Math.max(32000, plan.audio.bitrate * shrink);
+                    job.notes.length = 0;
+                    blob = await v.convert(source, plan, job);
+                }
+                if (plan.bytes && blob.size > plan.bytes) job.notes.push(`It came out at ${v.formatBytes(blob.size)}, a little over the size asked for. Choose a smaller size to make it smaller still.`);
+                return { blob, kind: plan.audioOnly ? 'audio' : 'video', ext: v.FORMATS[plan.format].ext };
             });
-            encoder.configure(config);
-            // Frames read again with the right colours are handled in order, one after another, as copying them is
-            // asynchronous.
-            let chain = Promise.resolve(), pending = 0;
-            const handle = frame => {
-                // Once the encoder has failed it is closed, so frames still coming from the decoder are dropped.
-                if (failure) {
-                    frame.close();
-                    return;
-                }
-                done++;
-                // A lower frame rate keeps one frame each interval, evenly spaced, and drops the rest.
-                if (interval) {
-                    if (nextTime === null) nextTime = frame.timestamp;
-                    if (frame.timestamp + interval / 4 < nextTime) {
-                        frame.close();
-                        return;
-                    }
-                    nextTime += interval;
-                    while (nextTime <= frame.timestamp) nextTime += interval;
-                }
-                const timestamp = frame.timestamp, duration = frame.duration || frameLength;
-                try {
-                    if (!gpu) {
-                        context.drawImage(frame, 0, 0, width, height);
-                        frame.close();
-                        emit(canvas, timestamp, interval || duration);
-                    } else {
-                        gpu.push(frame);
-                        frame.close();
-                        if (plan.double) {
-                            // The frame halfway between this one and the last, then this one, each for half as long.
-                            if (previous) emit(gpu.middle(), (previous.timestamp + timestamp) / 2, (timestamp - previous.timestamp) / 2);
-                            emit(gpu.latest(), timestamp, duration / 2);
-                        } else {
-                            emit(gpu.latest(), timestamp, interval || duration);
-                        }
-                    }
-                } catch (ex) {
-                    if (frame.format !== null) frame.close();
-                    failure = failure || ex;
-                    return;
-                }
-                previous = { timestamp, duration };
-                if (done % 10 === 0) t._progressTo(done, count, `Video: frame ${done} of ${count}`);
-            };
-            const decoder = new VideoDecoder({
-                output: frame => {
-                    if (!fixColors) return handle(frame);
-                    pending++;
-                    chain = chain.then(() => failure ? frame.close() : reread(frame, fixColors).then(handle))
-                        .catch(ex => { failure = failure || ex; })
-                        .finally(() => { pending--; });
-                },
-                error: e => { failure = failure || e; },
+        },
+        /** Save the frame showing at the chosen time, at full size. */
+        async saveFrame() {
+            const t = this;
+            if (!t._source || t._busy) return;
+            const v = V();
+            const time = Math.round(parseFloat(t._frameTime.value) * 1e6);
+            const type = t._imageType.value;
+            await t._work('Saving the frame...', async job => {
+                const [shot] = await v.grabFrames(t._source, [time], job);
+                const blob = await v.canvasImage(shot.canvas, type);
+                const clock = v.formatClock(shot.time / 1e6).replace(/[:.]/g, '-');
+                return { blob, kind: 'image', ext: type.split('/')[1].replace('jpeg', 'jpg'), name: `${t._name.value || 'video'}-frame-${clock}` };
             });
-            decoder.configure(decoderConfig);
-            await eachFrame(track.blob || source.file, frames, async (i, data) => {
-                if (failure) return;
-                await room(decoder, 'decodeQueueSize');
-                await room(encoder, 'encodeQueueSize');
-                if (pending > MAX_QUEUE) await chain;
-                const at = i * FIELDS;
-                decoder.decode(new EncodedVideoChunk({ type: frames[at + 5] ? 'key' : 'delta', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
-            }, () => t._cancelled || !!failure);
-            if (!t._cancelled && !failure) {
-                try {
-                    await decoder.flush();
-                    await chain;
-                    // The last frame's second half: it is held, since there is no later frame to move towards.
-                    if (plan.double && previous && !failure) emit(gpu.latest(), previous.timestamp + previous.duration / 2, previous.duration / 2);
-                    await encoder.flush();
-                } catch (ex) {
-                    failure = failure || ex;
-                }
-            }
-            await chain;
-            if (gpu) gpu.close();
-            if (decoder.state !== 'closed') decoder.close();
-            if (encoder.state !== 'closed') encoder.close();
-            if (failure) throw `The video could not be converted: ${failure.message || failure}`;
-            if (t._cancelled) throw 'Cancelled.';
-            // Firefox's H.264 encoder gives a malformed description; it is rebuilt from the first key frame.
-            if (description && plan.encodeAs !== 'vp9') description = await webui.worker.h264_repair_avcc(description, firstKey || new Uint8Array());
-            const ratio = (track.width && track.codedWidth) ? track.width / track.codedWidth : 1;
-            return {
-                video: true,
-                codec: config.codec,
-                description: description || new Uint8Array(),
-                width, height,
-                displayWidth: Math.round(width * ratio),
-                displayHeight: height,
-                rotation: track.rotation || 0,
-                language: track.language || 'und',
-                frames: Float64Array.from(list),
-                blob: store.finish(),
-            };
         },
-        /** Decode the audio, mix it to one or two channels, and encode it as AAC or Opus. */
-        async _encodeAudio(source, plan) {
+        /** A contact sheet of pictures from all through the video. */
+        async makeSheet() {
             const t = this;
-            const track = source.audio;
-            if (typeof AudioDecoder === 'undefined' || typeof AudioEncoder === 'undefined') {
-                throw noCodecs('re-encode audio');
-            }
-            const decoderConfig = { codec: track.codecString, sampleRate: Math.round(track.sampleRate), numberOfChannels: track.channels };
-            if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
-            const supported = track.codecString && await AudioDecoder.isConfigSupported(decoderConfig).then(r => r.supported, () => false);
-            if (!supported) {
-                throw `This browser can't decode ${codecName(track.codecString)} audio, so it can't re-encode it. Keep the original audio, and choose a format that can hold it, such as MKV.`;
-            }
-            const config = await audioConfig(plan.encodeAs, Math.round(track.sampleRate), plan.channels);
-            if (!config) throw `This browser can't encode ${plan.encodeAs.map(codecName).join(' or ')} audio.`;
-            const frames = await t._framesOf(source, track);
-            const count = frames.length / FIELDS;
-            const store = new FrameStore();
-            const list = [];
-            let description = null;
-            let failure = null;
-            const encoder = new AudioEncoder({
-                output: (chunk, meta) => {
-                    if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
-                    const data = new Uint8Array(chunk.byteLength);
-                    chunk.copyTo(data);
-                    list.push(store.add(data), data.length, chunk.timestamp, 0, chunk.duration || 0, 1);
-                },
-                error: e => { failure = failure || e; },
+            if (!t._source || t._busy) return;
+            const v = V();
+            const [columns, rows] = t._sheet.value.split('x').map(n => parseInt(n));
+            const type = t._imageType.value;
+            await t._work('Making the contact sheet...', async job => {
+                const canvas = await v.contactSheet(t._source, { columns, rows }, job);
+                const blob = await v.canvasImage(canvas, type);
+                return { blob, kind: 'image', ext: type.split('/')[1].replace('jpeg', 'jpg'), name: `${t._name.value || 'video'}-contact-sheet` };
             });
-            encoder.configure(config);
-            const decoder = new AudioDecoder({
-                output: data => {
-                    if (failure) {
-                        data.close();
-                        return;
-                    }
-                    // Leave out audio before time zero, such as AAC's priming samples, which the original's edit
-                    // list hid. Kept, it would start the new audio early.
-                    const skip = data.timestamp < 0 ? Math.min(data.numberOfFrames, Math.round(-data.timestamp * data.sampleRate / 1e6)) : 0;
-                    const n = data.numberOfFrames - skip;
-                    if (n <= 0) {
-                        data.close();
-                        return;
-                    }
-                    const planes = [];
-                    for (let c = 0; c < data.numberOfChannels; c++) {
-                        const plane = new Float32Array(n);
-                        data.copyTo(plane, { planeIndex: c, format: 'f32-planar', frameOffset: skip, frameCount: n });
-                        planes.push(plane);
-                    }
-                    const timestamp = skip ? 0 : data.timestamp;
-                    const mixed = new AudioData({ format: 'f32-planar', sampleRate: data.sampleRate, numberOfFrames: n, numberOfChannels: plan.channels, timestamp, data: mixChannels(planes, n, plan.channels) });
-                    data.close();
-                    encoder.encode(mixed);
-                    mixed.close();
-                },
-                error: e => { failure = failure || e; },
-            });
-            decoder.configure(decoderConfig);
-            let done = 0;
-            await eachFrame(track.blob || source.file, frames, async (i, data) => {
-                if (failure) return;
-                await room(decoder, 'decodeQueueSize');
-                await room(encoder, 'encodeQueueSize');
-                const at = i * FIELDS;
-                decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
-                if (++done % 50 === 0) t._progressTo(done, count, `Audio: ${Math.round(done / count * 100)}%`);
-            }, () => t._cancelled || !!failure);
-            if (!t._cancelled && !failure) {
-                try {
-                    await decoder.flush();
-                    await encoder.flush();
-                } catch (ex) {
-                    failure = failure || ex;
-                }
-            }
-            if (decoder.state !== 'closed') decoder.close();
-            if (encoder.state !== 'closed') encoder.close();
-            if (failure) throw `The audio could not be converted: ${failure.message || failure}`;
-            if (t._cancelled) throw 'Cancelled.';
-            const opus = config.codec === 'opus';
-            if (opus && plan.encodeAs.includes('mp4a.40.2')) t._notes.push('The audio was encoded as Opus, since this browser cannot encode AAC. Most current players play it; for older ones, use Chrome or Edge on Windows or a Mac, or Safari.');
-            return {
-                video: false,
-                codec: opus ? 'opus' : config.codec,
-                description: description || new Uint8Array(),
-                // Opus always runs at 48 kHz; AAC keeps the source rate.
-                sampleRate: opus ? 48000 : Math.round(track.sampleRate),
-                channels: plan.channels,
-                language: track.language || 'und',
-                playSeconds: track.playSeconds || track.seconds,
-                frames: Float64Array.from(list),
-                blob: store.finish(),
-            };
         },
-        /** The bytes of one frame of an output track: from the encoder, or a slice of the original file. */
-        _part(source, track, i, frames) {
-            const offset = frames[i * FIELDS], size = frames[i * FIELDS + 1];
-            return (track.blob || source.file).slice(offset, offset + size);
-        },
-        /** An MP4 or MOV file: the new header, then each run of samples. */
-        async _buildMp4(source, tracks, brand) {
-            const quicktime = brand === 'mov';
+        _show(blob, kind, ext, name, ms) {
             const t = this;
-            const built = [];
-            for (const tr of tracks) {
-                if (tr.native) {
-                    built.push({ settings: tr.native.settings, entry: tr.native.entry, samples: tr.native.samples, track: tr });
-                    continue;
-                }
-                const opus = family(tr.codec) === 'opus';
-                const timescale = tr.video ? 90000 : opus ? 48000 : Math.round(tr.sampleRate) || 48000;
-                const { samples, first } = mp4Samples(tr.frames, timescale);
-                const settings = {
-                    video: tr.video,
-                    timescale,
-                    language: packLanguage(tr.language),
-                    matrix: matrixFor(tr.rotation || 0, tr.width || 0, tr.height || 0),
-                    width: tr.video ? Math.round((tr.displayWidth || tr.width) * 65536) : 0,
-                    height: tr.video ? Math.round((tr.displayHeight || tr.height) * 65536) : 0,
-                    edits: [],
-                    editTimescale: 1000,
-                };
-                if (!tr.video) {
-                    // Skip the codec's start-up delay (Opus's pre-skip, or audio before time zero), and end where the
-                    // original audio ends rather than at the encoder's padding, so sound stays in step with the picture.
-                    let skip = opus ? opusPreSkip(tr.description) : 0;
-                    if (first < 0) skip += -first;
-                    if (skip > 0) settings.edits = [[Math.round((tr.playSeconds || 0) * 1000), skip, 0x10000]];
-                }
-                let entry;
-                try {
-                    entry = await webui.worker.mp4_sample_entry(tr.codec, tr.description, tr.width || 0, tr.height || 0, tr.channels || 0, tr.video ? 0 : (opus ? 48000 : Math.round(tr.sampleRate)));
-                } catch (ex) {
-                    throw `${codecName(tr.codec)} can't be written to ${quicktime ? 'MOV' : 'MP4'}: ${ex}`;
-                }
-                built.push({ settings, entry, samples, track: tr });
-            }
-            const spec = { quicktime, brand, tracks: built.map(b => ({ ...b.settings, entryLength: b.entry.length, sampleCount: b.samples.length / FIELDS })) };
-            const entries = new Uint8Array(built.reduce((n, b) => n + b.entry.length, 0));
-            let at = 0;
-            for (const b of built) { entries.set(b.entry, at); at += b.entry.length; }
-            const samples = new Float64Array(built.reduce((n, b) => n + b.samples.length, 0));
-            at = 0;
-            for (const b of built) { samples.set(b.samples, at); at += b.samples.length; }
-            const out = await webui.worker.mp4_header(JSON.stringify(spec), entries, samples);
-            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-            const headerLength = view.getUint32(0);
-            const parts = [out.slice(4, 4 + headerLength)];
-            for (let pos = 4 + headerLength; pos + 12 <= out.length; pos += 12) {
-                const b = built[view.getUint32(pos)];
-                const first = view.getUint32(pos + 4), count = view.getUint32(pos + 8);
-                const blob = b.track.native ? source.file : (b.track.blob || source.file);
-                // Copied samples that sit next to each other in the original become one slice.
-                let start = -1, end = -1;
-                for (let i = first; i < first + count; i++) {
-                    const offset = b.samples[i * FIELDS], size = b.samples[i * FIELDS + 1];
-                    if (offset === end) { end += size; continue; }
-                    if (start >= 0) parts.push(blob.slice(start, end));
-                    start = offset;
-                    end = offset + size;
-                }
-                if (start >= 0) parts.push(blob.slice(start, end));
-            }
-            return new Blob(parts, { type: brand === 'm4a' ? 'audio/mp4' : quicktime ? 'video/quicktime' : 'video/mp4' });
-        },
-        /** A WebM or MKV file, laid out by the worker, with each frame put in its place. */
-        async _buildMkv(source, tracks, webm) {
-            const t = this;
-            const spec = {
-                webm,
-                tracks: tracks.map(tr => {
-                    const opus = family(tr.codec) === 'opus';
-                    const delayUs = opus ? (tr.codecDelayUs || opusPreSkip(tr.description) * 1e6 / 48000) : 0;
-                    return {
-                        video: tr.video,
-                        codec: tr.codec,
-                        privateLength: tr.description.length,
-                        language: tr.language || 'und',
-                        width: tr.width || 0,
-                        height: tr.height || 0,
-                        displayWidth: tr.displayWidth || 0,
-                        displayHeight: tr.displayHeight || 0,
-                        rotation: tr.rotation || 0,
-                        sampleRate: tr.sampleRate || 48000,
-                        channels: tr.channels || 0,
-                        codecDelayNs: Math.round(delayUs * 1000),
-                        seekPreRollNs: opus ? 80000000 : 0,
-                        sampleCount: tr.frames.length / FIELDS,
-                    };
-                }),
-            };
-            const privates = new Uint8Array(tracks.reduce((n, tr) => n + tr.description.length, 0));
-            let at = 0;
-            for (const tr of tracks) { privates.set(tr.description, at); at += tr.description.length; }
-            const frames = new Float64Array(tracks.reduce((n, tr) => n + tr.frames.length, 0));
-            at = 0;
-            for (const tr of tracks) { frames.set(tr.frames, at); at += tr.frames.length; }
-            const out = await webui.worker.mkv_write(JSON.stringify(spec), privates, frames);
-            const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
-            const parts = [];
-            for (let pos = 0; pos < out.length;) {
-                if (out[pos] === 0) {
-                    const length = view.getUint32(pos + 1);
-                    parts.push(out.subarray(pos + 5, pos + 5 + length));
-                    pos += 5 + length;
-                } else {
-                    const tr = tracks[view.getUint32(pos + 1)];
-                    parts.push(t._part(source, tr, view.getUint32(pos + 5), tr.frames));
-                    pos += 9;
-                }
-            }
-            const audioOnly = tracks.every(tr => !tr.video);
-            return new Blob(parts, { type: webm ? (audioOnly ? 'audio/webm' : 'video/webm') : 'video/x-matroska' });
-        },
-        /** Decode the audio to 16-bit PCM and write it as a WAV file, mixing channels when asked. */
-        async _buildWav(source, plan) {
-            const t = this;
-            const track = source.audio;
-            if (typeof AudioDecoder === 'undefined') throw noCodecs('decode audio');
-            const decoderConfig = { codec: track.codecString, sampleRate: Math.round(track.sampleRate), numberOfChannels: track.channels };
-            if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
-            const supported = track.codecString && await AudioDecoder.isConfigSupported(decoderConfig).then(r => r.supported, () => false);
-            if (!supported) throw `This browser can't decode ${codecName(track.codecString)} audio, so it can't make a WAV file.`;
-            const frames = await t._framesOf(source, track);
-            const count = frames.length / FIELDS;
-            const channels = plan.channels;
-            const rate = Math.round(track.sampleRate);
-            // Stop where the original's audio ends, leaving out any padding after it.
-            let left = Math.round((track.playSeconds || track.seconds || source.seconds) * rate);
-            const store = new FrameStore();
-            let failure = null;
-            const decoder = new AudioDecoder({
-                output: data => {
-                    const skip = data.timestamp < 0 ? Math.min(data.numberOfFrames, Math.round(-data.timestamp * data.sampleRate / 1e6)) : 0;
-                    const n = Math.min(data.numberOfFrames - skip, left);
-                    if (n <= 0) {
-                        data.close();
-                        return;
-                    }
-                    const planes = [];
-                    for (let c = 0; c < data.numberOfChannels; c++) {
-                        const plane = new Float32Array(n);
-                        data.copyTo(plane, { planeIndex: c, format: 'f32-planar', frameOffset: skip, frameCount: n });
-                        planes.push(plane);
-                    }
-                    data.close();
-                    left -= n;
-                    // Keep every channel when their number doesn't change, or mix to mono or stereo.
-                    const out = channels === planes.length ? planes : (() => {
-                        const mixed = mixChannels(planes, n, channels);
-                        return channels === 2 ? [mixed.subarray(0, n), mixed.subarray(n)] : [mixed];
-                    })();
-                    const pcm = new Int16Array(n * out.length);
-                    for (let i = 0; i < n; i++) {
-                        for (let c = 0; c < out.length; c++) {
-                            const v = Math.max(-1, Math.min(1, out[c][i]));
-                            pcm[i * out.length + c] = v < 0 ? v * 0x8000 : v * 0x7fff;
-                        }
-                    }
-                    store.add(new Uint8Array(pcm.buffer));
-                },
-                error: e => { failure = failure || e; },
-            });
-            decoder.configure(decoderConfig);
-            let done = 0;
-            await eachFrame(track.blob || source.file, frames, async (i, data) => {
-                if (failure) return;
-                await room(decoder, 'decodeQueueSize');
-                const at = i * FIELDS;
-                decoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: Math.round(frames[at + 2]), duration: Math.round(frames[at + 4]) || undefined, data }));
-                if (++done % 50 === 0) t._progressTo(done, count, `Audio: ${Math.round(done / count * 100)}%`);
-            }, () => t._cancelled || !!failure);
-            if (!t._cancelled && !failure) await decoder.flush().catch(ex => { failure = failure || ex; });
-            if (decoder.state !== 'closed') decoder.close();
-            if (failure) throw `The audio could not be decoded: ${failure.message || failure}`;
-            if (t._cancelled) throw 'Cancelled.';
-            const data = store.finish();
-            // The WAV header: RIFF, a fmt chunk for 16-bit PCM, and the data chunk's size. WAV has no place for
-            // a comment players show, so nothing else is added.
-            const header = new DataView(new ArrayBuffer(44));
-            const text = (at, value) => [...value].forEach((c, i) => header.setUint8(at + i, c.charCodeAt(0)));
-            text(0, 'RIFF');
-            header.setUint32(4, 36 + data.size, true);
-            text(8, 'WAVE');
-            text(12, 'fmt ');
-            header.setUint32(16, 16, true);
-            header.setUint16(20, 1, true);
-            header.setUint16(22, channels, true);
-            header.setUint32(24, rate, true);
-            header.setUint32(28, rate * channels * 2, true);
-            header.setUint16(32, channels * 2, true);
-            header.setUint16(34, 16, true);
-            text(36, 'data');
-            header.setUint32(40, data.size, true);
-            return new Blob([header.buffer, data], { type: 'audio/wav' });
-        },
-        _show(blob, format, ms) {
-            const t = this;
+            const v = V();
             t.output = blob;
-            t._outputFormat = format;
+            t._outputExt = ext;
+            t._outputName = name || '';
             if (t._outputUrl) URL.revokeObjectURL(t._outputUrl);
             t._outputUrl = URL.createObjectURL(blob);
-            t._preview.src = t._outputUrl;
-            const before = t._source.file.size;
+            const image = kind === 'image';
+            t._image.hidden = !image;
+            t._preview.hidden = image;
+            if (image) {
+                t._image.src = t._outputUrl;
+                t._preview.removeAttribute('src');
+            } else {
+                t._preview.src = t._outputUrl;
+                t._image.removeAttribute('src');
+            }
+            const before = (t._source || t._gif).file.size;
             const change = blob.size <= before ? `${Math.round((1 - blob.size / before) * 100)}% smaller` : `${Math.round((blob.size / before - 1) * 100)}% larger`;
-            t._resultText.textContent = [`Done in ${(ms / 1000).toFixed(1)} s. ${formatBytes(before)} → ${formatBytes(blob.size)} (${change}).`, ...t._notes].join(' ');
+            const sizes = image && t._tool === 'frames' ? `${v.formatBytes(blob.size)}.` : `${v.formatBytes(before)} → ${v.formatBytes(blob.size)} (${change}).`;
+            t._resultText.textContent = [`Done in ${(ms / 1000).toFixed(1)} s. ${sizes}`, ...t._notes].join(' ');
             t._result.hidden = false;
-            t.dispatchEvent(new CustomEvent('converted', { bubbles: true, detail: { size: blob.size, format } }));
+            t.dispatchEvent(new CustomEvent('converted', { bubbles: true, detail: { size: blob.size, format: ext } }));
         },
         download() {
             const t = this;
             if (!t.output) return;
-            const ext = FORMATS[t._outputFormat].ext;
-            const base = `${t._name.value || ''}`.trim().replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(mp4|mov|m4v|webm|mkv|m4a|wav|ts|mts|m2ts)$/i, '') || 'video';
-            const link = webui.create('a', { href: t._outputUrl, download: `${base}.${ext}` });
+            const typed = `${t._outputName || t._name.value || ''}`.trim();
+            const base = typed.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(mp4|mov|m4v|webm|mkv|m4a|wav|ts|mts|m2ts|gif|png|jpg|webp)$/i, '') || 'video';
+            const suffix = t._outputName ? '' : (t._tool === 'speed' ? (t._reverse.checked ? '-reversed' : `-${t._speed.value}x`) : SUFFIX[t._tool] || '');
+            const link = webui.create('a', { href: t._outputUrl, download: `${base}${base.endsWith(suffix) ? '' : suffix}.${t._outputExt}` });
             document.body.appendChild(link);
             link.click();
             link.remove();
         },
         shadowTemplate: `
 <div class="pick">
-<label class="file-button">Choose a Video<input type="file" accept="${ACCEPT}"></label>
+<label class="file-button"><span>Choose a Video</span><input class="video-file" type="file" accept="${ACCEPT}"></label>
 <span class="file-name">MP4, MOV, M4V, WebM, MKV, or MPEG-TS. Or drop one here.</span>
 </div>
 <p class="status" role="status" hidden></p>
@@ -1613,14 +806,51 @@ void main() {
 <p class="found">Found in this video:</p>
 <ul class="metadata"></ul>
 </div>
+<video class="source" controls preload="metadata" data-tools="trim gif" hidden></video>
+<div class="preview-box" hidden><canvas class="preview" aria-label="Preview"></canvas></div>
 <div class="settings">
-<label><span>Format</span><select class="format"><optgroup label="Video"><option value="mp4">MP4</option><option value="mov">MOV</option><option value="webm">WebM</option><option value="mkv">MKV</option></optgroup><optgroup label="Audio only"><option value="m4a">M4A</option><option value="weba">WebM audio</option><option value="wav">WAV</option></optgroup></select></label>
-<label><span>Resolution</span><select class="resolution"></select></label>
-<label><span>Frame rate</span><select class="fps"></select></label>
-<label><span>Audio</span><select class="audio"></select></label>
+<label data-tools="convert trim rotate crop speed audio compress gif-to-video"><span>Format</span><select class="format"><optgroup label="Video"><option value="mp4">MP4</option><option value="mov">MOV</option><option value="webm">WebM</option><option value="mkv">MKV</option></optgroup><optgroup label="Audio only"><option value="m4a">M4A</option><option value="weba">WebM audio</option><option value="wav">WAV</option></optgroup></select></label>
+<label data-tools="convert"><span>Resolution</span><select class="resolution"></select></label>
+<label data-tools="convert"><span>Frame rate</span><select class="fps"></select></label>
+<label data-tools="convert"><span>Audio</span><select class="audio"></select></label>
+<label data-tools="trim gif"><span>Start</span><input class="start time" type="text" inputmode="decimal" spellcheck="false" value="0:00.0"></label>
+<button type="button" class="use-start" data-tools="trim gif">Start at the player's time</button>
+<label data-tools="trim gif"><span>End</span><input class="end time" type="text" inputmode="decimal" spellcheck="false" value="0:00.0"></label>
+<button type="button" class="use-end" data-tools="trim gif">End at the player's time</button>
+<label data-tools="trim"><span>Cut</span><select class="cut-mode"><option value="fast">Fast, no quality loss</option><option value="exact">Exact, re-encoded</option></select></label>
+<label data-tools="rotate"><span>Turn</span><select class="turn"><option value="90">90° right</option><option value="180">180°</option><option value="270">90° left</option><option value="0">Don't turn</option></select></label>
+<label data-tools="rotate"><span>Flip</span><select class="flip"><option value="none">Don't flip</option><option value="h">Left to right (mirror)</option><option value="v">Upside down</option></select></label>
+<label data-tools="rotate"><span>How</span><select class="turn-method"><option value="lossless">Lossless: players turn it</option><option value="encode">Re-encode: turn the picture itself</option></select></label>
+<label data-tools="frames" class="wide"><span>Time</span><input class="frame-time" type="range" min="0" max="1" step="0.01" value="0"></label>
+<label data-tools="frames"><span>At</span><input class="frame-clock time" type="text" inputmode="decimal" spellcheck="false" value="0:00.0"></label>
+<label data-tools="frames"><span>Image</span><select class="image-type"><option value="image/png">PNG</option><option value="image/jpeg">JPG</option><option value="image/webp">WebP</option></select></label>
+<button type="button" class="save-frame" data-tools="frames">Save This Frame</button>
+<label data-tools="frames"><span>Contact sheet</span><select class="sheet"><option value="3x3">3 × 3 pictures</option><option value="4x4" selected>4 × 4 pictures</option><option value="5x6">5 × 6 pictures</option><option value="6x8">6 × 8 pictures</option></select></label>
+<button type="button" class="make-sheet" data-tools="frames">Make Contact Sheet</button>
+<label data-tools="compress"><span>Make it under</span><select class="target"><option value="8">8 MB</option><option value="10" selected>10 MB (Discord)</option><option value="16">16 MB (WhatsApp)</option><option value="25">25 MB (email)</option><option value="50">50 MB</option><option value="100">100 MB</option><option value="custom">Another size</option></select></label>
+<label data-tools="compress"><span>Size in MB</span><input class="target-mb" type="number" min="0.01" step="any" value="20"></label>
+<label data-tools="gif"><span>Frames a second</span><select class="gif-fps"><option value="5">5</option><option value="10">10</option><option value="15" selected>15</option><option value="20">20</option><option value="25">25</option><option value="30">30</option></select></label>
+<label data-tools="gif"><span>Size</span><select class="gif-width"></select></label>
+<label data-tools="gif"><span>Save as</span><select class="gif-format"><option value="gif">GIF</option><option value="webp">Animated WebP (smaller)</option></select></label>
+<label data-tools="gif-to-video"><span>Play the GIF</span><select class="loops"><option value="1">Once</option><option value="2">2 times</option><option value="3">3 times</option><option value="5">5 times</option><option value="10">10 times</option></select></label>
+<label data-tools="gif-to-video"><span>Behind see-through parts</span><select class="background"><option value="#ffffff">White</option><option value="#000000">Black</option></select></label>
+<label data-tools="crop"><span>Shape</span><select class="aspect"><option value="original">Original</option><option value="16:9">16:9 (widescreen)</option><option value="9:16" selected>9:16 (Shorts, Reels, TikTok)</option><option value="1:1">1:1 (square)</option><option value="4:5">4:5 (Instagram)</option><option value="4:3">4:3</option><option value="21:9">21:9 (cinema)</option></select></label>
+<label data-tools="crop"><span>Fill</span><select class="fill"><option value="crop">Crop to fill the shape</option><option value="blur">Fit, over a blurred copy</option><option value="bars">Fit, with black bars</option></select></label>
+<label data-tools="crop"><span>Zoom</span><input class="zoom" type="range" min="1" max="3" step="0.05" value="1"></label>
+<label data-tools="crop"><span>Left to right</span><input class="pos-x" type="range" min="0" max="100" step="1" value="50"></label>
+<label data-tools="crop"><span>Top to bottom</span><input class="pos-y" type="range" min="0" max="100" step="1" value="50"></label>
+<label data-tools="speed"><span>Speed</span><select class="speed"><option value="0.25">0.25× (slow motion)</option><option value="0.5">0.5× (slow motion)</option><option value="0.75">0.75×</option><option value="1">1× (same speed)</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2" selected>2×</option><option value="3">3×</option><option value="4">4×</option><option value="8">8× (time-lapse)</option><option value="16">16× (time-lapse)</option></select></label>
+<label data-tools="speed" class="check"><input class="reverse" type="checkbox"><span>Play backwards</span></label>
+<label data-tools="speed" class="check"><input class="keep-pitch" type="checkbox" checked><span>Keep the voice's pitch</span></label>
+<label data-tools="speed" class="check"><input class="smooth" type="checkbox" checked><span>Smooth slow motion</span></label>
+<label data-tools="audio"><span>Soundtrack</span><select class="soundtrack"><option value="keep">Keep it</option><option value="replace">Replace it with a file</option><option value="remove">Remove it</option></select></label>
+<label data-tools="audio"><span>New soundtrack</span><input class="music-file" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.oga,.opus,.flac,.weba"></label>
+<label data-tools="audio" class="check"><input class="loop-music" type="checkbox" checked><span>Repeat it to fill the video</span></label>
+<label data-tools="audio"><span>Loudness</span><select class="loudness"><option value="0">Leave it</option><option value="-14" selected>Even out to -14 LUFS (YouTube, Spotify)</option><option value="-16">Even out to -16 LUFS (podcasts)</option><option value="-23">Even out to -23 LUFS (broadcast)</option></select></label>
+<label data-tools="audio"><span>Volume</span><select class="volume"><option value="-12">Down 12 dB</option><option value="-6">Down 6 dB</option><option value="-3">Down 3 dB</option><option value="0" selected>No change</option><option value="3">Up 3 dB</option><option value="6">Up 6 dB</option><option value="12">Up 12 dB</option></select></label>
 </div>
 <p class="plan" aria-live="polite"></p>
-<div class="buttons"><button type="button" class="convert">Remove Metadata</button></div>
+<div class="buttons" data-tools="convert trim rotate compress gif gif-to-video crop speed audio"><button type="button" class="convert">Remove Metadata</button></div>
 <div class="progress" hidden>
 <progress value="0" max="1"></progress>
 <span class="progress-text" aria-live="polite"></span>
@@ -1629,7 +859,8 @@ void main() {
 </div>
 <div class="result" hidden>
 <p class="result-text" aria-live="polite"></p>
-<video controls preload="metadata"></video>
+<video class="output" controls preload="metadata"></video>
+<img class="output" alt="The new picture" hidden>
 <div class="actions">
 <label class="name-box"><span>File name</span><input class="name" type="text" spellcheck="false"></label>
 <button type="button" class="download">Download</button>
@@ -1641,7 +872,7 @@ void main() {
 .pick { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:1rem; padding:1.5rem; border:2px dashed color-mix(in srgb, currentColor 35%, transparent); border-radius:var(--corners, 3px); }
 .pick[dragging] { border-color:var(--color-button, #0b78ce); background-color:color-mix(in srgb, var(--color-button, #0b78ce) 15%, transparent); }
 button, .file-button { font:inherit; padding:0.45em 1.1em; border-radius:var(--corners, 3px); border:1px solid color-mix(in srgb, currentColor 30%, transparent); background-color:transparent; color:inherit; cursor:pointer; }
-.file-button, button.convert, button.download { position:relative; background-color:var(--color-button, #0b78ce); color:var(--color-button-offset, #fff); border-color:transparent; font-weight:bold; }
+.file-button, button.convert, button.download, button.save-frame, button.make-sheet { position:relative; background-color:var(--color-button, #0b78ce); color:var(--color-button-offset, #fff); border-color:transparent; font-weight:bold; }
 button:disabled { opacity:0.6; cursor:wait; }
 .file-button input { position:absolute; inset:0; opacity:0; cursor:pointer; width:100%; }
 button:focus-visible, select:focus-visible, input:focus-visible, .file-button:focus-within, video:focus-visible { outline:var(--focus-outline, 2px solid currentColor); outline-offset:var(--focus-offset, 2px); }
@@ -1656,12 +887,19 @@ button:focus-visible, select:focus-visible, input:focus-visible, .file-button:fo
 .settings { display:flex; flex-wrap:wrap; align-items:end; gap:var(--padding, 0.5rem) calc(var(--padding, 0.5rem) * 2); }
 label { display:flex; flex-direction:column; gap:0.2rem; font-size:0.95em; }
 label > span { font-weight:bold; }
-select, input[type=text] { font:inherit; color:inherit; background-color:color-mix(in srgb, currentColor 8%, transparent); border:1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius:var(--corners, 3px); padding:0.35em 0.5em; }
+label.check { flex-direction:row; align-items:center; gap:0.4rem; }
+label.check > span { font-weight:normal; }
+label.wide { flex:1 1 100%; }
+input[type=range] { width:100%; min-width:8rem; }
+input.time { width:6.5rem; }
+select, input[type=text], input[type=number] { font:inherit; color:inherit; background-color:color-mix(in srgb, currentColor 8%, transparent); border:1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius:var(--corners, 3px); padding:0.35em 0.5em; }
 select option { color:#000; background-color:#fff; }
 .plan { margin:0; }
 .progress { display:flex; flex-wrap:wrap; align-items:center; gap:var(--padding, 0.5rem); }
 progress { flex:1 1 16rem; height:1.2rem; }
-video { width:100%; max-height:28rem; background-color:#000; border-radius:var(--corners, 3px); }
+video, img.output { width:100%; max-height:28rem; background-color:#000; border-radius:var(--corners, 3px); object-fit:contain; }
+.preview-box { display:flex; justify-content:center; background-color:#000; border-radius:var(--corners, 3px); padding:var(--padding, 0.5rem); }
+canvas.preview { max-width:100%; max-height:24rem; }
 .result-text { margin:0; }
 .actions { display:flex; flex-wrap:wrap; align-items:end; gap:var(--padding, 0.5rem); }
 .name-box { flex:0 1 18rem; }

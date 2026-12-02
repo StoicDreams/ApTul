@@ -1,6 +1,7 @@
 //! Video files, read and written in the worker for the Video Converter. Decoding and encoding are done by the
 //! browser (WebCodecs); this module only reads and writes the files around the video and audio.
 
+pub mod gif;
 pub mod h264;
 pub mod mkv;
 pub mod mp4;
@@ -583,4 +584,52 @@ mod tests {
         assert_eq!(rotation(&[0, 0x10000, 0, -0x10000, 0, 0, 0, 0, 0x40000000]), 90);
         assert_eq!(rotation(&[-0x10000, 0, 0, 0, -0x10000, 0, 0, 0, 0x40000000]), 180);
     }
+}
+
+// ---------------------------------------------------------------- GIF
+
+thread_local! {
+    /// The GIF being written, a frame at a time.
+    static GIF_OUT: std::cell::RefCell<Option<gif::Encoder>> = const { std::cell::RefCell::new(None) };
+    /// The GIF being read, a frame at a time.
+    static GIF_IN: std::cell::RefCell<Option<gif::Decoder>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Start writing an animated GIF of this size that loops `loops` times (0 = forever). Returns its first bytes.
+/// ```javascript,ignore
+/// await webui.worker.gif_begin(480, 270, 0);
+/// ```
+#[wasm_bindgen]
+pub fn gif_begin(width: u16, height: u16, loops: u16) {
+    GIF_OUT.with(|g| *g.borrow_mut() = Some(gif::Encoder::new(width, height, loops)));
+}
+
+/// Add a frame of RGBA pixels shown for `delay` hundredths of a second. Returns the bytes ready so far.
+#[wasm_bindgen]
+pub fn gif_add(rgba: &[u8], delay: u16) -> Result<Vec<u8>, String> {
+    GIF_OUT.with(|g| g.borrow_mut().as_mut().ok_or_else(|| "No GIF has been started.".to_string())?.add(rgba, delay))
+}
+
+/// End the GIF. Returns its last bytes.
+#[wasm_bindgen]
+pub fn gif_finish() -> Vec<u8> {
+    GIF_OUT.with(|g| g.borrow_mut().take().map(|mut e| e.finish()).unwrap_or_default())
+}
+
+/// Open a GIF to read its frames: its size, loop count, and each frame's delay in hundredths of a second, as JSON.
+/// ```javascript,ignore
+/// const info = JSON.parse(await webui.worker.gif_open(bytes)); // {"width":320,"height":240,"loops":0,"delays":[10,10]}
+/// ```
+#[wasm_bindgen]
+pub fn gif_open(bytes: &[u8]) -> Result<String, String> {
+    let d = gif::Decoder::new(bytes.to_vec())?;
+    let info = json!({ "width": d.width, "height": d.height, "loops": d.loops, "delays": d.frames.iter().map(|f| f.delay).collect::<Vec<_>>() }).to_string();
+    GIF_IN.with(|g| *g.borrow_mut() = Some(d));
+    Ok(info)
+}
+
+/// The open GIF's next frame, as a whole RGBA picture, transparent where nothing has been drawn.
+#[wasm_bindgen]
+pub fn gif_next() -> Result<Vec<u8>, String> {
+    GIF_IN.with(|g| g.borrow_mut().as_mut().ok_or_else(|| "No GIF is open.".to_string())?.next_frame())
 }

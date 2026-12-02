@@ -29,6 +29,20 @@
 ### Video Tools
 
 - [Video Converter](/video-converter): Convert MP4, MOV, WebM, MKV, and MPEG-TS, upscale to 4K, double or lower the frame rate, change the audio, extract audio, and remove metadata.
+- [Trim Video](/trim-video): Cut a video to the part you want, instantly and without quality loss, or exactly to the frame.
+- [Compress Video](/compress-video): Make a video fit a size limit, such as 10 MB for Discord or 25 MB for email.
+- [Crop & Reframe Video](/crop-video): Crop a video, or reframe it as vertical 9:16, square, or widescreen, with a blurred or black fill.
+- [Rotate & Flip Video](/rotate-video): Turn sideways videos upright without re-encoding, or turn and flip the picture itself.
+- [Change Video Speed](/change-video-speed): Speed up, slow down, or reverse a video, with smooth slow motion and the voice's pitch kept.
+- [Change Video Audio](/change-video-audio): Change a video's volume, even out its loudness, or replace its soundtrack, with the video copied as it is.
+- [Video to GIF](/video-to-gif): Make an animated GIF or WebP from part of a video, with the size and frame rate you choose.
+- [GIF to MP4](/gif-to-mp4): Convert animated GIFs to MP4 or WebM videos, which are much smaller and play everywhere.
+- [Video Frame Grabber](/video-frame-grabber): Save any frame of a video as a full-size image, or a contact sheet of pictures from through the video.
+- [Extract Audio from Video](/video-to-audio): Save the sound from a video as M4A, WebM audio, or WAV, copied without loss where it can be.
+- [MOV to MP4 Converter](/mov-to-mp4): Convert MOV videos from iPhones and QuickTime to MP4, usually without re-encoding.
+- [WebM to MP4 Converter](/webm-to-mp4): Convert WebM screen and browser recordings to MP4 for editing apps, phones, and social sites.
+- [MKV to MP4 Converter](/mkv-to-mp4): Convert MKV videos to MP4, copying H.264 and AAC without re-encoding.
+- [Remove Video Metadata](/remove-video-metadata): Remove GPS location, phone details, and dates from videos without re-encoding, before you share them.
 
 ### Developer Tools
 

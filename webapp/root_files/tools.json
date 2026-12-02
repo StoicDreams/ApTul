@@ -45,6 +45,104 @@
             "icon": "film"
         },
         {
+            "url": "/trim-video",
+            "name": "Trim Video",
+            "description": "Cut a video to the part you want, instantly and without quality loss, or exactly to the frame.",
+            "category": "video",
+            "icon": "scissors"
+        },
+        {
+            "url": "/compress-video",
+            "name": "Compress Video",
+            "description": "Make a video fit a size limit, such as 10 MB for Discord or 25 MB for email.",
+            "category": "video",
+            "icon": "compress"
+        },
+        {
+            "url": "/crop-video",
+            "name": "Crop & Reframe Video",
+            "description": "Crop a video, or reframe it as vertical 9:16, square, or widescreen, with a blurred or black fill.",
+            "category": "video",
+            "icon": "crop"
+        },
+        {
+            "url": "/rotate-video",
+            "name": "Rotate & Flip Video",
+            "description": "Turn sideways videos upright without re-encoding, or turn and flip the picture itself.",
+            "category": "video",
+            "icon": "refresh"
+        },
+        {
+            "url": "/change-video-speed",
+            "name": "Change Video Speed",
+            "description": "Speed up, slow down, or reverse a video, with smooth slow motion and the voice's pitch kept.",
+            "category": "video",
+            "icon": "fast-forward"
+        },
+        {
+            "url": "/change-video-audio",
+            "name": "Change Video Audio",
+            "description": "Change a video's volume, even out its loudness, or replace its soundtrack, with the video copied as it is.",
+            "category": "video",
+            "icon": "volume"
+        },
+        {
+            "url": "/video-to-gif",
+            "name": "Video to GIF",
+            "description": "Make an animated GIF or WebP from part of a video, with the size and frame rate you choose.",
+            "category": "video",
+            "icon": "images"
+        },
+        {
+            "url": "/gif-to-mp4",
+            "name": "GIF to MP4",
+            "description": "Convert animated GIFs to MP4 or WebM videos, which are much smaller and play everywhere.",
+            "category": "video",
+            "icon": "video"
+        },
+        {
+            "url": "/video-frame-grabber",
+            "name": "Video Frame Grabber",
+            "description": "Save any frame of a video as a full-size image, or a contact sheet of pictures from through the video.",
+            "category": "video",
+            "icon": "camera"
+        },
+        {
+            "url": "/video-to-audio",
+            "name": "Extract Audio from Video",
+            "description": "Save the sound from a video as M4A, WebM audio, or WAV, copied without loss where it can be.",
+            "category": "video",
+            "icon": "music"
+        },
+        {
+            "url": "/mov-to-mp4",
+            "name": "MOV to MP4 Converter",
+            "description": "Convert MOV videos from iPhones and QuickTime to MP4, usually without re-encoding.",
+            "category": "video",
+            "icon": "arrows-left-right"
+        },
+        {
+            "url": "/webm-to-mp4",
+            "name": "WebM to MP4 Converter",
+            "description": "Convert WebM screen and browser recordings to MP4 for editing apps, phones, and social sites.",
+            "category": "video",
+            "icon": "shuffle"
+        },
+        {
+            "url": "/mkv-to-mp4",
+            "name": "MKV to MP4 Converter",
+            "description": "Convert MKV videos to MP4, copying H.264 and AAC without re-encoding.",
+            "category": "video",
+            "icon": "file"
+        },
+        {
+            "url": "/remove-video-metadata",
+            "name": "Remove Video Metadata",
+            "description": "Remove GPS location, phone details, and dates from videos without re-encoding, before you share them.",
+            "category": "video",
+            "icon": "location|ban"
+        },
+        {
             "url": "/image-converter",
             "name": "Image Converter & Resizer",
             "description": "Resize images and convert between WebP, PNG, JPG, ICO, and BMP, with photo metadata removed.",

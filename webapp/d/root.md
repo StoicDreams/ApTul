@@ -35,6 +35,11 @@
 - [Rotate & Flip Video](/rotate-video): Turn sideways videos upright without re-encoding, or turn and flip the picture itself.
 - [Change Video Speed](/change-video-speed): Speed up, slow down, or reverse a video, with smooth slow motion and the voice's pitch kept.
 - [Change Video Audio](/change-video-audio): Change a video's volume, even out its loudness, or replace its soundtrack, with the video copied as it is.
+- [Join Videos](/merge-videos): Join clips end to end into one video, without re-encoding when they match.
+- [Screen Recorder](/screen-recorder): Record the screen, a window, or a tab with sound and the microphone, saved as MP4 or WebM.
+- [Burn In Subtitles](/burn-subtitles): Draw subtitles into a video's picture, so they show in every player and on social sites.
+- [Extract Subtitles](/extract-subtitles): Save the subtitle tracks in MKV, WebM, and MP4 videos as SRT or WebVTT files.
+- [Subtitle Converter](/subtitle-converter): Convert subtitles between SRT and VTT, turn ASS into either, and shift their timing.
 - [Video to GIF](/video-to-gif): Make an animated GIF or WebP from part of a video, with the size and frame rate you choose.
 - [GIF to MP4](/gif-to-mp4): Convert animated GIFs to MP4 or WebM videos, which are much smaller and play everywhere.
 - [Video Frame Grabber](/video-frame-grabber): Save any frame of a video as a full-size image, or a contact sheet of pictures from through the video.

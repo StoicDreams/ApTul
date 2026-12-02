@@ -388,7 +388,10 @@ fn read_trak(body: &[u8], found: &mut Vec<String>) -> Result<Option<Track>, Stri
             "hint" => "Streaming hint track",
             _ => "Other track",
         });
-        return Ok(Some(track));
+        // Subtitle tracks are read on, for their format and samples, so their text can be saved.
+        if !matches!(kind.as_str(), "text" | "sbtl" | "subt") {
+            return Ok(Some(track));
+        }
     }
     let minf = match child(&mdia, "minf") {
         Some(m) => atoms(m.body)?,
@@ -401,7 +404,12 @@ fn read_trak(body: &[u8], found: &mut Vec<String>) -> Result<Option<Track>, Stri
     if let Some(stsd) = child(&stbl, "stsd") {
         let entries = atoms(stsd.body.get(8..).unwrap_or_default())?;
         if let Some(entry) = entries.first() {
-            read_sample_entry(&mut track, entry)?;
+            if matches!(track.kind, Kind::Other(_)) {
+                track.sample_entry = entry.whole.to_vec();
+                track.codec = entry.kind.clone();
+            } else {
+                read_sample_entry(&mut track, entry)?;
+            }
         }
     }
     read_samples(&mut track, &stbl)?;
@@ -1219,6 +1227,17 @@ pub fn keep(track: &Track, movie_timescale: u32) -> OutTrack {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subtitle_tracks_keep_their_format_and_samples() {
+        let file = include_bytes!("../../../tests/fixtures/video/subtitled.mp4");
+        let at = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let movie = super::read_moov(&file[at..at + size], false).unwrap();
+        let text = movie.tracks.iter().find(|t| matches!(&t.kind, super::Kind::Other(k) if k == "sbtl" || k == "text")).unwrap();
+        assert_eq!(text.codec, "tx3g");
+        assert!(text.samples.len() >= 3, "{}", text.samples.len());
+    }
+
     use super::*;
 
     const SAMPLE_MP4: &[u8] = include_bytes!("../../../tests/fixtures/video/sample.mp4");

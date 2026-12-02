@@ -87,6 +87,41 @@
             "icon": "volume"
         },
         {
+            "url": "/merge-videos",
+            "name": "Join Videos",
+            "description": "Join clips end to end into one video, without re-encoding when they match.",
+            "category": "video",
+            "icon": "layers"
+        },
+        {
+            "url": "/screen-recorder",
+            "name": "Screen Recorder",
+            "description": "Record the screen, a window, or a tab with sound and the microphone, saved as MP4 or WebM.",
+            "category": "video",
+            "icon": "desktop"
+        },
+        {
+            "url": "/burn-subtitles",
+            "name": "Burn In Subtitles",
+            "description": "Draw subtitles into a video's picture, so they show in every player and on social sites.",
+            "category": "video",
+            "icon": "comment"
+        },
+        {
+            "url": "/extract-subtitles",
+            "name": "Extract Subtitles",
+            "description": "Save the subtitle tracks in MKV, WebM, and MP4 videos as SRT or WebVTT files.",
+            "category": "video",
+            "icon": "quote"
+        },
+        {
+            "url": "/subtitle-converter",
+            "name": "Subtitle Converter",
+            "description": "Convert subtitles between SRT and VTT, turn ASS into either, and shift their timing.",
+            "category": "video",
+            "icon": "comment-dots"
+        },
+        {
             "url": "/video-to-gif",
             "name": "Video to GIF",
             "description": "Make an animated GIF or WebP from part of a video, with the size and frame rate you choose.",

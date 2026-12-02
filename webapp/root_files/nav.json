@@ -136,6 +136,31 @@
                 "url": "/change-video-audio"
             },
             {
+                "name": "Join Videos",
+                "icon": "layers",
+                "url": "/merge-videos"
+            },
+            {
+                "name": "Screen Recorder",
+                "icon": "desktop",
+                "url": "/screen-recorder"
+            },
+            {
+                "name": "Burn In Subtitles",
+                "icon": "comment",
+                "url": "/burn-subtitles"
+            },
+            {
+                "name": "Extract Subtitles",
+                "icon": "quote",
+                "url": "/extract-subtitles"
+            },
+            {
+                "name": "Subtitle Converter",
+                "icon": "comment-dots",
+                "url": "/subtitle-converter"
+            },
+            {
                 "name": "Video to GIF",
                 "icon": "images",
                 "url": "/video-to-gif"

@@ -443,3 +443,117 @@ test('a new soundtrack replaces the audio, repeated to fill the video', async ({
     await run(page);
     expect(kinds((await readOutput(page)).movie).map(t => t.kind)).toEqual(['video']);
 });
+
+/** Add videos to Join Videos, and wait until they're listed. */
+async function addClips(page, ...names) {
+    const before = await tool(page).locator('ol.clips li').count();
+    await tool(page).locator('input.video-file').setInputFiles(names.map(n => `${VIDEOS}/${n}`));
+    await expect(tool(page).locator('ol.clips li')).toHaveCount(before + names.length);
+}
+
+test('joining matching clips copies them without re-encoding', async ({ page }) => {
+    await openPage(page, '/merge-videos');
+    await expect(tool(page).locator('.file-button')).toContainText('Add Videos');
+    await addClips(page, 'sample.mp4');
+    await expect(tool(page).locator('.plan')).toHaveText('Add at least two videos to join.');
+    await addClips(page, 'sample.mp4');
+    await expect(tool(page).locator('.plan')).toContainText('join 2 videos (0:04 in all) in this order, copying the video without re-encoding, copying the audio');
+    await expect(tool(page).locator('button.convert')).toHaveText('Join Videos');
+    await run(page);
+    const out = (await readOutput(page)).movie;
+    const clipBytes = await tool(page).evaluate(el => el._clips[0].video.bytes);
+    expect([track(out, 'video').sampleCount, track(out, 'video').bytes]).toEqual([120, clipBytes * 2]);
+    expect(Math.abs(track(out, 'video').playSeconds - 4)).toBeLessThan(0.05);
+    expect(Math.abs(track(out, 'audio').playSeconds - 4)).toBeLessThan(0.1);
+    expect(await firstFrameSize(page)).toEqual([320, 240]);
+});
+
+test('joining clips that differ re-encodes them, with silence where a clip has no sound', async ({ page }) => {
+    await openPage(page, '/merge-videos');
+    await addClips(page, 'motion.mp4', 'sample.mp4');
+    await expect(tool(page).locator('ol.clips li .clip-name')).toHaveText(['motion.mp4', 'sample.mp4']);
+    // The order can be changed: sample.mp4 first.
+    await tool(page).locator('ol.clips button[aria-label="Move sample.mp4 up"]').click();
+    await expect(tool(page).locator('ol.clips li .clip-name')).toHaveText(['sample.mp4', 'motion.mp4']);
+    await expect(tool(page).locator('.plan')).toContainText('re-encoding the video as H.264 at 320 × 240, the first video\'s size');
+    await expect(tool(page).locator('.plan')).toContainText('re-encoding the audio, silent where a video has none');
+    await run(page);
+    const out = (await readOutput(page)).movie;
+    expect(track(out, 'video').sampleCount).toBe(90);
+    expect(Math.abs(track(out, 'video').playSeconds - 3)).toBeLessThan(0.05);
+    expect(Math.abs(track(out, 'audio').playSeconds - 3)).toBeLessThan(0.1);
+    // The second clip starts where the first ends: frame 60 is motion.mp4's first, its square's left edge at 40.
+    const rows = await outputRows(page, 120);
+    expect(Math.abs(squareIn(rows[60]).left - 40)).toBeLessThanOrEqual(2);
+    await tool(page).locator('ol.clips button[aria-label="Remove sample.mp4"]').click();
+    await expect(tool(page).locator('ol.clips li .clip-name')).toHaveText(['motion.mp4']);
+});
+
+const SRT = `1
+00:00:00,200 --> 00:00:00,900
+First line
+
+2
+00:00:01,000 --> 00:00:01,600
+<i>Second</i>, with
+two lines
+
+3
+00:00:01,700 --> 00:00:01,950
+Third
+`;
+
+test('extracting subtitles saves an MKV video\'s tracks as SRT or WebVTT', async ({ page }) => {
+    // subtitled.mkv: sample.mp4 with subtitles.srt as an SRT track (English) and as an ASS track (French).
+    await open(page, '/extract-subtitles', 'subtitled.mkv');
+    await expect(tool(page).locator('select.sub-track option')).toHaveText(['Track 1 (eng): SRT', 'Track 2 (fra): ASS']);
+    await expect(tool(page).locator('button.convert')).toHaveText('Extract Subtitles');
+    await run(page);
+    await expect(tool(page).locator('pre.output-text')).toContainText('First line');
+    expect(await tool(page).evaluate(el => el.output.text())).toBe(SRT);
+    await tool(page).locator('select.sub-track').selectOption('1');
+    await tool(page).locator('select.sub-format').selectOption('vtt');
+    await run(page);
+    const vtt = await tool(page).evaluate(el => el.output.text());
+    expect(vtt).toContain('WEBVTT');
+    expect(vtt).toContain('00:00:01.000 --> 00:00:01.600\nSecond, with\ntwo lines');
+    const download = page.waitForEvent('download');
+    await tool(page).locator('button.download').click();
+    expect((await download).suggestedFilename()).toBe('subtitled.vtt');
+});
+
+test('extracting subtitles reads an MP4 video\'s timed text track', async ({ page }) => {
+    await open(page, '/extract-subtitles', 'subtitled.mp4');
+    await expect(tool(page).locator('select.sub-track option')).toHaveText(['Track 1 (eng): MP4 text']);
+    await run(page);
+    // MP4 timed text has no tags, so the italics are gone; the words and times are the same.
+    expect(await tool(page).evaluate(el => el.output.text())).toBe(SRT.replace('<i>Second</i>', 'Second'));
+});
+
+test('extracting subtitles says when a video has none', async ({ page }) => {
+    await open(page, '/extract-subtitles', 'sample.mp4');
+    await expect(tool(page).locator('.plan')).toContainText('This video has no subtitle tracks.');
+    await expect(tool(page).locator('button.convert')).toBeDisabled();
+});
+
+test('burning in subtitles draws each line only while it shows', async ({ page }) => {
+    await open(page, '/burn-subtitles', 'motion.mp4');
+    await expect(tool(page).locator('.plan')).toContainText('Choose a subtitle file');
+    await tool(page).locator('input.sub-file').setInputFiles(`${VIDEOS}/subtitles.srt`);
+    await expect(tool(page).locator('.plan')).toContainText('draw the subtitles from subtitles.srt into the picture');
+    await run(page);
+    // The subtitles are drawn into the picture, the tool's output, so the pixels are checked: row 218, near the
+    // bottom of motion.mp4's black picture, has white letters while "First line" shows (0.2 to 0.9 s) and not before.
+    const rows = await outputRows(page, 218);
+    const white = row => row.filter(v => v > 200).length;
+    expect(white(rows[3])).toBe(0);
+    expect(white(rows[15])).toBeGreaterThan(10);
+});
+
+test('burning in subtitles can use the video\'s own track', async ({ page }) => {
+    await open(page, '/burn-subtitles', 'subtitled.mkv');
+    await tool(page).locator('select.burn-source').selectOption('0');
+    await expect(tool(page).locator('input.sub-file')).toBeHidden();
+    await run(page);
+    expect(kinds((await readOutput(page)).movie).map(t => t.kind)).toEqual(['video', 'audio']);
+});

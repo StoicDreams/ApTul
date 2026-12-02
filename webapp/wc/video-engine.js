@@ -730,7 +730,8 @@ void main() {
         const video = source.tracks.find(tr => tr.kind === 'video');
         const audio = source.tracks.find(tr => tr.kind === 'audio');
         if (!video && !audio) throw 'This file has no video or audio track.';
-        Object.assign(source, { file, video, audio });
+        const subtitles = window.ApTulSubtitles ? source.tracks.filter(tr => tr !== video && tr !== audio && window.ApTulSubtitles.isSubtitles(tr)) : [];
+        Object.assign(source, { file, video, audio, subtitles });
         for (const tr of source.tracks) tr.blob = tr.blob || file;
         if (video) {
             // The video's frame table, read now so its key frames are known while choosing a cut.
@@ -793,7 +794,8 @@ void main() {
         }
         const info = JSON.parse(await webui.worker.mkv_finish());
         for (const track of info.tracks) {
-            if (track.kind === 'video' || track.kind === 'audio') track.frames = await webui.worker.mkv_samples(track.index);
+            // Subtitle tracks (type 17) too, for reading their text.
+            if (track.kind === 'video' || track.kind === 'audio' || track.kind === 'type 17') track.frames = await webui.worker.mkv_samples(track.index);
         }
         const webm = info.docType === 'webm';
         return { kind: 'mkv', format: webm ? 'webm' : 'mkv', label: webm ? 'WebM' : 'MKV', seconds: info.seconds, metadata: info.metadata, tracks: info.tracks };
@@ -1191,8 +1193,11 @@ void main() {
                 try {
                     const picture = place ? place(frame) : frame;
                     if (!gpu) {
+                        const shownAt = frame.timestamp;
                         context.drawImage(picture, 0, 0, width, height);
                         frame.close();
+                        // Captions and other drawing over the new picture, by the time in the source.
+                        if (plan.overlay) plan.overlay(context, shownAt, width, height);
                         emit(canvas, timestamp, interval || duration);
                     } else {
                         gpu.push(picture);
@@ -1646,7 +1651,7 @@ void main() {
     /** An audio sink that encodes to AAC or Opus. Its finish() gives the new track. */
     async function encoderSink(source, plan, job) {
         if (typeof AudioEncoder === 'undefined') throw noCodecs('re-encode audio');
-        const rate = plan.replace ? plan.replace.rate : Math.round(source.audio.sampleRate);
+        const rate = plan.sampleRate || (plan.replace ? plan.replace.rate : Math.round(source.audio.sampleRate));
         const config = await audioConfig(plan.encodeAs, rate, plan.channels, plan.bitrate);
         if (!config) throw `This browser can't encode ${plan.encodeAs.map(codecName).join(' or ')} audio.`;
         const store = new FrameStore();
@@ -1691,7 +1696,7 @@ void main() {
                     // Opus always runs at 48 kHz; AAC keeps the source rate.
                     sampleRate: opus ? 48000 : rate,
                     channels: plan.channels,
-                    language: (source.audio && source.audio.language) || 'und',
+                    language: (source && source.audio && source.audio.language) || 'und',
                     playSeconds: written / rate,
                     frames: Float64Array.from(list),
                     blob: store.finish(),
@@ -1922,6 +1927,199 @@ void main() {
         }
         if (job.cancelled()) throw cancelledError;
         return buildFile(source, tracks, plan.format);
+    }
+
+    // ---------------------------------------------------------------- Merging
+
+    const sameBytes = (a, b) => (a || []).length === (b || []).length && [...(a || [])].every((v, i) => v === b[i]);
+    /**
+     * Whether every clip's track of this kind can be joined without re-encoding: each clip has one, with the same codec,
+     * codec settings (description), and size or sample rate and channels.
+     */
+    function sameTracks(sources, kind) {
+        const tracks = sources.map(s => s[kind]);
+        if (tracks.some(t => !t)) return false;
+        const [a] = tracks;
+        return tracks.every(t => t.codecString === a.codecString && sameBytes(t.description, a.description)
+            && (kind === 'video' ? t.codedWidth === a.codedWidth && t.codedHeight === a.codedHeight && (t.rotation || 0) === (a.rotation || 0)
+                : Math.round(t.sampleRate) === Math.round(a.sampleRate) && t.channels === a.channels));
+    }
+    /** How long a clip lasts in a merge, in microseconds: its video, or its audio when it has no video. */
+    async function clipLength(source) {
+        const track = source.video || source.audio;
+        return trackEnd(await framesOf(source, track));
+    }
+
+    /**
+     * Join clips end to end. plan: format, video ('copy' or 'encode', with encodeAs, width, and height: clips of
+     * another shape are fitted inside with black bars), audio ('copy', 'encode' with encodeAs, channels, and
+     * sampleRate, or null). Copied tracks keep every clip's frames as they are, with the files joined into one Blob;
+     * encoded audio is silent where a clip has none.
+     */
+    async function mergeVideos(sources, plan, job) {
+        const lengths = [];
+        for (const s of sources) lengths.push(await clipLength(s));
+        const starts = lengths.map((_, k) => lengths.slice(0, k).reduce((a, b) => a + b, 0));
+        const total = lengths.reduce((a, b) => a + b, 0);
+        const copied = async kind => {
+            const blobs = [], list = [];
+            let bytes = 0;
+            for (let k = 0; k < sources.length; k++) {
+                const s = sources[k], track = s[kind];
+                const frames = await framesOf(s, track);
+                const blob = track.blob || s.file;
+                for (let i = 0; i < frames.length; i += FIELDS) {
+                    const pts = frames[i + 2];
+                    // Audio from before a clip's start (codec priming) or past its end would overlap its neighbours.
+                    if (kind === 'audio' && ((k > 0 && pts < 0) || pts >= lengths[k])) continue;
+                    list.push(frames[i] + bytes, frames[i + 1], pts + starts[k], 0, frames[i + 4], frames[i + 5]);
+                }
+                blobs.push(blob);
+                bytes += blob.size;
+            }
+            const first = sources[0][kind];
+            return {
+                video: kind === 'video',
+                codec: first.codecString,
+                description: new Uint8Array(first.description || []),
+                width: first.codedWidth,
+                height: first.codedHeight,
+                displayWidth: first.width,
+                displayHeight: first.height,
+                rotation: first.rotation || 0,
+                sampleRate: first.sampleRate,
+                channels: first.channels,
+                language: first.language || 'und',
+                playSeconds: total / 1e6,
+                codecDelayUs: first.codecDelayUs || 0,
+                frames: Float64Array.from(list),
+                blob: new Blob(blobs),
+            };
+        };
+        const tracks = [];
+        if (plan.video === 'copy') tracks.push(await copied('video'));
+        else if (plan.video) tracks.push(await mergeEncodeVideo(sources, plan, starts, total, job));
+        if (plan.audio === 'copy') tracks.push(await copied('audio'));
+        else if (plan.audio) {
+            const sink = await encoderSink(null, { ...plan.audio }, job);
+            const rate = plan.audio.sampleRate, channels = plan.audio.channels;
+            try {
+                for (let k = 0; k < sources.length; k++) {
+                    let written = 0;
+                    const wanted = Math.round(lengths[k] * rate / 1e6);
+                    const write = async (planes, n) => {
+                        n = Math.min(n, wanted - written);
+                        if (n <= 0) return;
+                        await sink.write(planes.map(p => p.subarray(0, n)), n, rate);
+                        written += n;
+                    };
+                    if (sources[k].audio) {
+                        let resample = null;
+                        await decodeAudio(sources[k], job, null, async (planes, n, inRate) => {
+                            planes = mixPlanes(planes, n, channels);
+                            if (Math.round(inRate) !== rate) {
+                                resample = resample || new Resample(channels, inRate / rate);
+                                planes = resample.push(planes, n);
+                                n = planes[0].length;
+                            }
+                            await write(planes, n);
+                        });
+                    }
+                    // Silence for the rest of the clip: one with no sound, or sound shorter than its picture.
+                    while (written < wanted) {
+                        const n = Math.min(48000, wanted - written);
+                        await write(Array.from({ length: channels }, () => new Float32Array(n)), n);
+                    }
+                    if (job.cancelled()) throw cancelledError;
+                }
+                tracks.push(await sink.finish());
+            } catch (ex) {
+                sink.abort();
+                throw ex;
+            }
+        }
+        if (job.cancelled()) throw cancelledError;
+        return buildFile({ file: tracks[0].blob }, tracks, plan.format);
+    }
+
+    /** Decode every clip's video, fit it to the first clip's size, and encode it as one video. */
+    async function mergeEncodeVideo(sources, plan, starts, total, job) {
+        if (typeof VideoDecoder === 'undefined' || typeof VideoEncoder === 'undefined') throw noCodecs('re-encode video');
+        const { width, height } = plan;
+        const framerate = Math.min(60, Math.max(...sources.map(s => s.video ? s.video.fps || 30 : 0), 1));
+        const config = await videoConfig(plan.encodeAs, width, height, framerate, 0);
+        if (!config) throw `This browser can't encode ${plan.encodeAs === 'vp9' ? 'VP9' : 'H.264'} video at ${width} × ${height}.`;
+        const store = new FrameStore();
+        const list = [];
+        let description = null, firstKey = null, failure = null, kept = 0;
+        const encoder = new VideoEncoder({
+            output: (chunk, meta) => {
+                if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
+                const data = new Uint8Array(chunk.byteLength);
+                chunk.copyTo(data);
+                if (!firstKey && chunk.type === 'key') firstKey = data;
+                list.push(store.add(data), data.length, chunk.timestamp, 0, chunk.duration || 0, chunk.type === 'key' ? 1 : 0);
+            },
+            error: e => { failure = failure || e; },
+        });
+        encoder.configure(config);
+        const gop = Math.round(framerate * 2);
+        const black = new OffscreenCanvas(width, height);
+        black.getContext('2d').fillRect(0, 0, width, height);
+        const count = sources.reduce((n, s) => n + (s.video ? s.video.sampleCount : 0), 0);
+        try {
+            for (let k = 0; k < sources.length; k++) {
+                const s = sources[k];
+                let first = true;
+                const emit = (picture, timestamp, duration) => {
+                    const frame = new VideoFrame(picture, { timestamp: Math.round(timestamp), duration: Math.round(duration) || undefined });
+                    // Each clip starts with a key frame, so the joins seek cleanly.
+                    encoder.encode(frame, { keyFrame: kept % gop === 0 || first });
+                    first = false;
+                    frame.close();
+                    kept++;
+                };
+                if (!s.video) {
+                    // A clip with only sound shows black for its length.
+                    emit(black, starts[k], (k + 1 < starts.length ? starts[k + 1] : total) - starts[k]);
+                    continue;
+                }
+                const place = placer({ width, height, turn: s.video.rotation || 0, fill: 'bars' }, s.video.codedWidth, s.video.codedHeight);
+                const frameLength = 1e6 / (s.video.fps || 30);
+                await decodeVideo(s, job, {}, async frame => {
+                    if (failure) return frame.close();
+                    await room(encoder, 'encodeQueueSize');
+                    const timestamp = frame.timestamp + starts[k], duration = frame.duration || frameLength;
+                    const picture = place(frame);
+                    frame.close();
+                    emit(picture, timestamp, duration);
+                    if (kept % 10 === 0) job.progress(kept, count, `Video: frame ${kept} of ${count}`);
+                });
+                if (failure) break;
+            }
+            if (!failure) await encoder.flush();
+        } catch (ex) {
+            if (ex === cancelledError || (typeof ex === 'string' && !failure)) throw ex;
+            failure = failure || ex;
+        } finally {
+            if (encoder.state !== 'closed') encoder.close();
+        }
+        if (failure) throw `The videos could not be joined: ${failure.message || failure}`;
+        if (job.cancelled()) throw cancelledError;
+        if (description && plan.encodeAs !== 'vp9') description = await webui.worker.h264_repair_avcc(description, firstKey || new Uint8Array());
+        return {
+            video: true,
+            codec: config.codec,
+            description: description || new Uint8Array(),
+            width, height,
+            displayWidth: width,
+            displayHeight: height,
+            rotation: 0,
+            language: 'und',
+            playSeconds: total / 1e6,
+            frames: Float64Array.from(list),
+            blob: store.finish(),
+        };
     }
 
     // ---------------------------------------------------------------- Pictures from videos
@@ -2200,7 +2398,7 @@ void main() {
         FIELDS, HEIGHTS, FORMATS, HOLDS, cancelledError,
         family, codecName, formatBytes, formatTime, formatClock, parseClock, channelName, even,
         readVideo, framesOf, keyFrameBefore, trackEnd,
-        convert, buildFile, grabFrames, contactSheet, canvasImage, makeAnimation, readGif, gifToVideo, decodeAudioFile, sizeFor,
+        convert, buildFile, grabFrames, mergeVideos, sameTracks, clipLength, contactSheet, canvasImage, makeAnimation, readGif, gifToVideo, decodeAudioFile, sizeFor,
         // For tests of the parts.
         Loudness, Stretch, placer,
     };

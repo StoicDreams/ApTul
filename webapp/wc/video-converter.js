@@ -21,30 +21,32 @@
      * Every new video has its unnecessary metadata removed, as the converter always did.
      */
     const ACCEPT = '.mp4,.m4v,.mov,.qt,.webm,.mkv,.ts,.mts,.m2ts,video/mp4,video/quicktime,video/webm,video/x-matroska,video/mp2t';
-    const TOOLS = ['convert', 'trim', 'rotate', 'frames', 'compress', 'gif', 'gif-to-video', 'crop', 'speed', 'audio'];
+    const TOOLS = ['convert', 'trim', 'rotate', 'frames', 'compress', 'gif', 'gif-to-video', 'crop', 'speed', 'audio', 'merge', 'extract-subtitles', 'burn-subtitles'];
     const FRAME_RATES = [60, 50, 30, 25, 24, 20, 15, 12, 10];
     /** Sizes a video can be upscaled to, by its short side. */
     const UPSCALE_HEIGHTS = [2160, 1440];
     const heightName = height => height === 2160 ? '4K, 2160p' : `${height}p`;
     /** What each tool adds to a file's name. */
-    const SUFFIX = { trim: '-trimmed', rotate: '-rotated', compress: '-compressed', crop: '-cropped', speed: '', audio: '-new-audio', 'gif-to-video': '' };
+    const SUFFIX = { trim: '-trimmed', rotate: '-rotated', compress: '-compressed', crop: '-cropped', speed: '', audio: '-new-audio', 'gif-to-video': '', merge: '-joined', 'burn-subtitles': '-subtitled', 'extract-subtitles': '' };
     const ASPECTS = { original: 0, '16:9': 16 / 9, '9:16': 9 / 16, '1:1': 1, '4:5': 4 / 5, '4:3': 4 / 3, '21:9': 21 / 9 };
     const V = () => window.ApTulVideo;
-    /** The engine, once its script (preloaded when the tool connects) has run. */
-    function engine() {
-        if (window.ApTulVideo) return Promise.resolve(window.ApTulVideo);
-        const script = [...document.scripts].find(el => /\/video-engine(\.min)?\.js/.test(el.src));
+    /** A script the tool preloads, once it has run: the engine or the subtitle reader. */
+    function loaded(global, name) {
+        if (window[global]) return Promise.resolve(window[global]);
+        const script = [...document.scripts].find(el => new RegExp(`/${name}(\\.min)?\\.js`).test(el.src));
         if (!script) return Promise.reject('The video tools did not load. Reload the page to try again.');
         return new Promise((resolve, reject) => {
-            script.addEventListener('load', () => resolve(window.ApTulVideo));
+            script.addEventListener('load', () => resolve(window[global]));
             script.addEventListener('error', () => reject('The video tools did not load. Reload the page to try again.'));
         });
     }
+    const engine = () => Promise.all([loaded('ApTulVideo', 'video-engine'), loaded('ApTulSubtitles', 'subtitles')]);
+    const Subs = () => window.ApTulSubtitles;
     // The formats, for showing which ones a tool offers before the engine has loaded.
     const V0 = { FORMATS: { mp4: {}, mov: {}, webm: {}, mkv: {}, m4a: { audioOnly: true }, weba: { audioOnly: true }, wav: { audioOnly: true } } };
 
     webui.define('app-video-converter', {
-        preload: 'app:video-engine',
+        preload: 'app:video-engine app:subtitles',
         attr: ['tool', 'format'],
         constructor() {
             const t = this;
@@ -100,6 +102,15 @@
             t._soundtrack = q('select.soundtrack');
             t._musicFile = q('input.music-file');
             t._loopMusic = q('input.loop-music');
+            t._clipList = q('ol.clips');
+            t._subTrack = q('select.sub-track');
+            t._subFormat = q('select.sub-format');
+            t._burnSource = q('select.burn-source');
+            t._subFile = q('input.sub-file');
+            t._subSize = q('select.sub-size');
+            t._subPlace = q('select.sub-place');
+            t._subLook = q('select.sub-look');
+            t._outputText = q('pre.output-text');
             t._plan = q('.plan');
             t._buttons = q('.buttons');
             t._convert = q('button.convert');
@@ -115,7 +126,8 @@
             t._download = q('button.download');
             t._file.addEventListener('change', ev => {
                 ev.stopPropagation();
-                if (t._file.files && t._file.files[0]) t.load(t._file.files[0]);
+                if (t._file.files && t._file.files.length) t._tool === 'merge' ? t.addClips([...t._file.files]) : t.load(t._file.files[0]);
+                t._file.value = '';
             });
             // Dropped files are handled here rather than by app-file-drop, which reads the whole file into memory.
             let depth = 0;
@@ -133,12 +145,28 @@
                 if (depth > 0 && --depth === 0) t._drop.removeAttribute('dragging');
             });
             t._drop.addEventListener('drop', ev => {
-                const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
-                if (!file) return;
+                const files = ev.dataTransfer && ev.dataTransfer.files ? [...ev.dataTransfer.files] : [];
+                if (!files.length) return;
                 ev.preventDefault();
                 depth = 0;
                 t._drop.removeAttribute('dragging');
-                t.load(file);
+                t._tool === 'merge' ? t.addClips(files) : t.load(files[0]);
+            });
+            // The clip list's buttons: move a clip up or down, or take it out.
+            t._clipList.addEventListener('click', ev => {
+                const button = ev.target.closest('button[data-move]');
+                if (!button || t._busy) return;
+                const i = parseInt(button.dataset.index), move = button.dataset.move;
+                const clips = t._clips;
+                if (move === 'remove') clips.splice(i, 1);
+                else {
+                    const j = move === 'up' ? i - 1 : i + 1;
+                    if (j < 0 || j >= clips.length) return;
+                    [clips[i], clips[j]] = [clips[j], clips[i]];
+                }
+                t._showClips();
+                const focus = t._clipList.querySelector(`button[data-index="${move === 'remove' ? Math.min(i, clips.length - 1) : move === 'up' ? i - 1 : i + 1}"][data-move="${move === 'remove' ? 'remove' : move}"]`);
+                if (focus) focus.focus();
             });
             // Every setting re-describes the plan; settings that change the picture redraw the preview too.
             t._settings.addEventListener('change', ev => {
@@ -193,14 +221,15 @@
             const tool = t._tool;
             for (const el of t.shadowRoot ? t.shadowRoot.querySelectorAll('[data-tools]') : []) el.hidden = !el.dataset.tools.split(' ').includes(tool);
             for (const el of t.template.querySelectorAll('[data-tools]')) el.hidden = !el.dataset.tools.split(' ').includes(tool);
-            const gif = tool === 'gif-to-video';
+            const gif = tool === 'gif-to-video', merge = tool === 'merge';
             t._file.accept = gif ? '.gif,image/gif' : ACCEPT;
-            t._fileButton.textContent = gif ? 'Choose a GIF' : 'Choose a Video';
-            t._fileName.textContent = gif ? 'An animated GIF. Or drop one here.' : 'MP4, MOV, M4V, WebM, MKV, or MPEG-TS. Or drop one here.';
-            t._metadataBox.hidden = gif || tool === 'frames';
+            t._file.multiple = merge;
+            t._fileButton.textContent = gif ? 'Choose a GIF' : merge ? 'Add Videos' : 'Choose a Video';
+            t._fileName.textContent = gif ? 'An animated GIF. Or drop one here.' : merge ? 'Two or more MP4, MOV, WebM, MKV, or MPEG-TS videos. Or drop them here.' : 'MP4, MOV, M4V, WebM, MKV, or MPEG-TS. Or drop one here.';
+            t._metadataBox.hidden = gif || tool === 'frames' || merge || tool === 'extract-subtitles';
             // Pictures and GIFs aren't videos, so these tools offer only the formats that make sense for them.
             const allowed = { convert: null, trim: null, audio: null, compress: ['mp4', 'webm'], 'gif-to-video': ['mp4', 'webm'] }[tool];
-            const videoOnly = ['rotate', 'crop', 'speed'].includes(tool);
+            const videoOnly = ['rotate', 'crop', 'speed', 'merge', 'burn-subtitles'].includes(tool);
             for (const option of t._format.querySelectorAll('option')) {
                 option.hidden = (allowed && !allowed.includes(option.value)) || (videoOnly && !!V0.FORMATS[option.value].audioOnly);
             }
@@ -246,7 +275,7 @@
                 } else {
                     const source = await V().readVideo(file, () => run === t._run, text => t._setStatus(text));
                     if (run !== t._run || !source) return;
-                    if (t._tool !== 'convert' && t._tool !== 'audio' && t._tool !== 'trim' && !source.video) throw 'This file has no video to work with. Choose a video.';
+                    if (!['convert', 'audio', 'trim', 'extract-subtitles'].includes(t._tool) && !source.video) throw 'This file has no video to work with. Choose a video.';
                     t._source = source;
                     t._showSource();
                 }
@@ -255,6 +284,56 @@
                 if (run !== t._run) return;
                 t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
             }
+        },
+        /** Read videos to join, and add them to the end of the list. */
+        async addClips(files) {
+            const t = this;
+            if (t._busy) return;
+            t._clips = t._clips || [];
+            t._result.hidden = true;
+            const run = t._run = (t._run || 0) + 1;
+            try {
+                await engine();
+                for (const [n, file] of files.entries()) {
+                    t._setStatus(`Reading ${file.name}${files.length > 1 ? ` (${n + 1} of ${files.length})` : ''}...`);
+                    const source = await V().readVideo(file, () => run === t._run, text => t._setStatus(text));
+                    if (run !== t._run) return;
+                    if (source) t._clips.push(source);
+                }
+                t._setStatus('');
+            } catch (ex) {
+                if (run === t._run) t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
+            }
+            t._showClips();
+        },
+        /** List the clips to join, in order, with buttons to move and remove them. */
+        _showClips() {
+            const t = this;
+            const v = V();
+            const clips = t._clips || [];
+            t._fileName.textContent = clips.length ? `${clips.length} video${clips.length === 1 ? '' : 's'} chosen. Add more, or drop them here.` : 'Two or more MP4, MOV, WebM, MKV, or MPEG-TS videos. Or drop them here.';
+            const button = (i, move, text, label, disabled) => {
+                const b = webui.create('button', { type: 'button', text, 'aria-label': label, title: label, 'data-move': move, 'data-index': `${i}` });
+                b.disabled = !!disabled;
+                return b;
+            };
+            t._clipList.replaceChildren(...clips.map((c, i) => {
+                const what = [v.formatTime(c.seconds), c.video ? `${c.video.shownWidth} × ${c.video.shownHeight} ${v.codecName(c.video.codecString)}` : 'audio only', c.audio ? v.codecName(c.audio.codecString) : 'no audio'].join(' · ');
+                const li = webui.create('li');
+                li.append(webui.create('span', { class: 'clip-name', text: `${c.file.name}` }), webui.create('span', { class: 'clip-facts', text: what }),
+                    button(i, 'up', '↑', `Move ${c.file.name} up`, i === 0), button(i, 'down', '↓', `Move ${c.file.name} down`, i === clips.length - 1), button(i, 'remove', '✕', `Remove ${c.file.name}`));
+                return li;
+            }));
+            if (!clips.length) {
+                t._about.hidden = true;
+                return;
+            }
+            const seconds = clips.reduce((n, c) => n + c.seconds, 0), bytes = clips.reduce((n, c) => n + c.file.size, 0);
+            t._summary.textContent = `${clips.length} video${clips.length === 1 ? '' : 's'} · ${v.formatTime(seconds)} in all · ${v.formatBytes(bytes)}`;
+            if (t._format.value === '' || !t._format.value || t._format.selectedOptions[0].hidden) t._format.value = clips[0].format === 'webm' ? 'webm' : clips[0].format === 'mkv' ? 'mkv' : 'mp4';
+            t._name.value = (clips[0].file.name.replace(/\.[^.]+$/, '') || 'video');
+            t._about.hidden = false;
+            t._showPlan();
         },
         _showGif() {
             const t = this;
@@ -326,6 +405,11 @@
                 for (const option of t._gifFps.querySelectorAll('option')) option.disabled = parseInt(option.value) > Math.round(video.fps || 30);
                 if (t._gifFps.selectedOptions[0] && t._gifFps.selectedOptions[0].disabled) t._gifFps.value = [...t._gifFps.options].reverse().find(o => !o.disabled).value;
             }
+            // Subtitle tracks, for extracting or burning in.
+            const subs = t._source.subtitles || [];
+            t._subTrack.replaceChildren(...(subs.length ? subs.map((tr, n) => webui.create('option', { value: `${n}`, text: Subs().trackName(tr, n + 1) })) : [webui.create('option', { value: '', text: 'No subtitle tracks' })]));
+            t._subTrack.disabled = !subs.length;
+            t._burnSource.replaceChildren(webui.create('option', { value: 'file', text: 'From a subtitle file' }), ...subs.map((tr, n) => webui.create('option', { value: `${n}`, text: Subs().trackName(tr, n + 1) })));
             // A player for picking times, where this browser can play the file.
             if (t._sourceUrl) URL.revokeObjectURL(t._sourceUrl);
             t._sourceUrl = null;
@@ -400,6 +484,7 @@
                 const text = `This will make a ${v.even(g.width)} × ${v.even(g.height)} ${format === 'webm' ? 'WebM (VP9)' : 'MP4 (H.264)'} video of the GIF${loops > 1 ? `, played ${loops} times` : ''}. Videos are usually far smaller than GIFs, and play everywhere.`;
                 return { plan: { format, gif: { format, loops, background: t._background.value } }, button: 'Make Video', text };
             }
+            if (tool === 'merge') return t._decideMerge();
             const s = t._source;
             const format = v.FORMATS[t._format.value] ? t._format.value : s.format;
             const audioOnly = !!v.FORMATS[format].audioOnly;
@@ -587,6 +672,26 @@
                     button = 'Compress';
                     break;
                 }
+                case 'extract-subtitles': {
+                    const track = (s.subtitles || [])[parseInt(t._subTrack.value)];
+                    if (!track) return { error: 'This video has no subtitle tracks. Subtitles shown as part of the picture can\'t be taken out.' };
+                    if (!Subs().readable(track)) return { error: 'This track holds subtitles as pictures (such as DVD or Blu-ray subtitles), which can\'t be saved as text.' };
+                    const as = t._subFormat.value === 'vtt' ? 'WebVTT' : 'SRT';
+                    return { plan: { extract: { track, format: t._subFormat.value } }, button: 'Extract Subtitles', text: `This will save the subtitles of ${Subs().trackName(track, parseInt(t._subTrack.value) + 1).replace(/^Track \d+/, 'this track').replace(/:.*$/, '')} as ${as}. The video isn't changed.` };
+                }
+                case 'burn-subtitles': {
+                    const fromFile = t._burnSource.value === 'file';
+                    const file = t._subFile.files && t._subFile.files[0];
+                    if (fromFile && !file) return { error: 'Choose a subtitle file (SRT, VTT, ASS, or SSA) to burn into the video.' };
+                    const track = fromFile ? null : (s.subtitles || [])[parseInt(t._burnSource.value)];
+                    if (track && !Subs().readable(track)) return { error: 'This track holds subtitles as pictures, which can\'t be drawn again.' };
+                    plan.video = { action: 'encode', encodeAs: videoAs };
+                    plan.burn = { file, track, style: { size: t._subSize.value, place: t._subPlace.value, look: t._subLook.value } };
+                    steps.push(`draw the subtitles ${fromFile ? `from ${file.name}` : 'of the chosen track'} into the picture, re-encoding the video as ${asName(videoAs)}`);
+                    keepAudio();
+                    button = 'Burn In Subtitles';
+                    break;
+                }
                 case 'gif': {
                     const range = t._range();
                     if (range.error) return { error: range.error };
@@ -612,6 +717,43 @@
             const text = `This will ${steps.join(', ')}, and remove the metadata.${reasons.length ? ` ${reasons.join('. ')}.` : ''}${notes.length ? ` ${notes.join(' ')}` : ''} Anything not re-encoded is copied without any loss.`;
             return { plan, button, text };
         },
+        /** What joining the chosen clips will do: copied when they all match, or re-encoded to the first one's size. */
+        _decideMerge() {
+            const t = this;
+            const v = V();
+            const clips = t._clips || [];
+            if (clips.length < 2) return { error: 'Add at least two videos to join.' };
+            const format = v.FORMATS[t._format.value] && !v.FORMATS[t._format.value].audioOnly ? t._format.value : 'mp4';
+            const holds = (kind, track) => v.HOLDS[format][kind].includes(v.family(track.codecString));
+            const videoAs = format === 'webm' ? 'vp9' : 'h264';
+            const audioAs = format === 'webm' ? ['opus'] : ['mp4a.40.2', 'opus'];
+            const first = clips.find(c => c.video);
+            if (!first) return { error: 'None of these files has video. Choose videos to join.' };
+            const plan = { format, merge: true };
+            const steps = [], reasons = [];
+            if (clips.every(c => c.video) && v.sameTracks(clips, 'video') && holds('video', first.video)) {
+                plan.video = 'copy';
+                steps.push('copying the video without re-encoding');
+            } else {
+                plan.video = 'encode';
+                Object.assign(plan, { encodeAs: videoAs, width: v.even(first.video.shownWidth), height: v.even(first.video.shownHeight) });
+                steps.push(`re-encoding the video as ${videoAs === 'vp9' ? 'VP9' : 'H.264'} at ${plan.width} × ${plan.height}, the first video's size`);
+                reasons.push(clips.every(c => c.video) && v.sameTracks(clips, 'video') ? `${v.FORMATS[format].label} can't hold ${v.codecName(first.video.codecString)} video` : 'the videos differ in codec, size, or settings, so they can\'t be copied as one; videos of another shape get black bars');
+            }
+            const firstAudio = clips.find(c => c.audio);
+            if (!firstAudio) plan.audio = null;
+            else if (clips.every(c => c.audio) && v.sameTracks(clips, 'audio') && holds('audio', firstAudio.audio)) {
+                plan.audio = 'copy';
+                steps.push('copying the audio');
+            } else {
+                const channels = Math.min(2, Math.max(...clips.filter(c => c.audio).map(c => c.audio.channels || 2)));
+                plan.audio = { encodeAs: audioAs, channels, sampleRate: format === 'webm' ? 48000 : Math.round(firstAudio.audio.sampleRate) };
+                steps.push(`re-encoding the audio${clips.some(c => !c.audio) ? ', silent where a video has none' : ''}`);
+            }
+            const seconds = clips.reduce((n, c) => n + c.seconds, 0);
+            const text = `This will join ${clips.length} videos (${v.formatTime(seconds)} in all) in this order, ${steps.join(', ')}, save it as ${v.FORMATS[format].label}, and remove the metadata.${reasons.length ? ` Why: ${reasons.join('; ')}.` : ''}`;
+            return { plan, button: 'Join Videos', text };
+        },
         /** Settings that only matter for one choice show only with it. */
         _showChoices() {
             const t = this;
@@ -621,11 +763,12 @@
             on(t._targetMb, t._target.value === 'custom');
             on(t._smooth, parseFloat(t._speed.value) < 1);
             on(t._keepPitch, !t._source || !!t._source.audio);
+            on(t._subFile, t._burnSource.value === 'file');
         },
         _showPlan() {
             const t = this;
             t._showChoices();
-            if (!t._source && !t._gif) return;
+            if (!t._source && !t._gif && !(t._clips && t._clips.length)) return;
             if (t._tool === 'frames') {
                 t._plan.textContent = 'Pick a moment with the slider or type its time, then save that frame, or a contact sheet of pictures from all through the video.';
                 return;
@@ -700,13 +843,28 @@
         /** Make the new file with the chosen settings, then show it. */
         async convert() {
             const t = this;
-            if ((!t._source && !t._gif) || t._busy) return;
+            if ((!t._source && !t._gif && !(t._clips && t._clips.length)) || t._busy) return;
             const decided = t._decide();
             if (decided.error) return t._setStatus(decided.error, 'danger');
             const v = V();
             const { plan } = decided;
             const tool = t._tool;
             await t._work('', async job => {
+                if (tool === 'merge') {
+                    const blob = await v.mergeVideos(t._clips, plan, job);
+                    return { blob, kind: 'video', ext: v.FORMATS[plan.format].ext };
+                }
+                if (tool === 'extract-subtitles') {
+                    const cues = await Subs().fromTrack(t._source, plan.extract.track);
+                    const vtt = plan.extract.format === 'vtt';
+                    const blob = new Blob([vtt ? Subs().toVtt(cues) : Subs().toSrt(cues)], { type: vtt ? 'text/vtt' : 'application/x-subrip' });
+                    job.notes.push(`${cues.length} subtitle${cues.length === 1 ? '' : 's'}.`);
+                    return { blob, kind: 'text', ext: vtt ? 'vtt' : 'srt' };
+                }
+                if (plan.burn) {
+                    const cues = plan.burn.file ? Subs().parse(await plan.burn.file.text()).cues : await Subs().fromTrack(t._source, plan.burn.track);
+                    plan.video.overlay = (ctx, time, width, height) => Subs().draw(ctx, cues, time / 1e6, width, height, plan.burn.style);
+                }
                 if (tool === 'gif-to-video') {
                     const blob = await v.gifToVideo(t._gif, plan.gif, job);
                     return { blob, kind: 'video', ext: v.FORMATS[plan.format].ext };
@@ -765,19 +923,24 @@
             t._outputName = name || '';
             if (t._outputUrl) URL.revokeObjectURL(t._outputUrl);
             t._outputUrl = URL.createObjectURL(blob);
-            const image = kind === 'image';
+            const image = kind === 'image', text = kind === 'text';
             t._image.hidden = !image;
-            t._preview.hidden = image;
-            if (image) {
+            t._preview.hidden = image || text;
+            t._outputText.hidden = !text;
+            if (text) {
+                blob.text().then(value => { t._outputText.textContent = value.length > 20000 ? `${value.slice(0, 20000)}\n…` : value; });
+                t._preview.removeAttribute('src');
+                t._image.removeAttribute('src');
+            } else if (image) {
                 t._image.src = t._outputUrl;
                 t._preview.removeAttribute('src');
             } else {
                 t._preview.src = t._outputUrl;
                 t._image.removeAttribute('src');
             }
-            const before = (t._source || t._gif).file.size;
+            const before = t._tool === 'merge' ? t._clips.reduce((n, c) => n + c.file.size, 0) : (t._source || t._gif).file.size;
             const change = blob.size <= before ? `${Math.round((1 - blob.size / before) * 100)}% smaller` : `${Math.round((blob.size / before - 1) * 100)}% larger`;
-            const sizes = image && t._tool === 'frames' ? `${v.formatBytes(blob.size)}.` : `${v.formatBytes(before)} → ${v.formatBytes(blob.size)} (${change}).`;
+            const sizes = (image && t._tool === 'frames') || text ? `${v.formatBytes(blob.size)}.` : `${v.formatBytes(before)} → ${v.formatBytes(blob.size)} (${change}).`;
             t._resultText.textContent = [`Done in ${(ms / 1000).toFixed(1)} s. ${sizes}`, ...t._notes].join(' ');
             t._result.hidden = false;
             t.dispatchEvent(new CustomEvent('converted', { bubbles: true, detail: { size: blob.size, format: ext } }));
@@ -786,7 +949,7 @@
             const t = this;
             if (!t.output) return;
             const typed = `${t._outputName || t._name.value || ''}`.trim();
-            const base = typed.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(mp4|mov|m4v|webm|mkv|m4a|wav|ts|mts|m2ts|gif|png|jpg|webp)$/i, '') || 'video';
+            const base = typed.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(mp4|mov|m4v|webm|mkv|m4a|wav|ts|mts|m2ts|gif|png|jpg|webp|srt|vtt)$/i, '') || 'video';
             const suffix = t._outputName ? '' : (t._tool === 'speed' ? (t._reverse.checked ? '-reversed' : `-${t._speed.value}x`) : SUFFIX[t._tool] || '');
             const link = webui.create('a', { href: t._outputUrl, download: `${base}${base.endsWith(suffix) ? '' : suffix}.${t._outputExt}` });
             document.body.appendChild(link);
@@ -806,10 +969,11 @@
 <p class="found">Found in this video:</p>
 <ul class="metadata"></ul>
 </div>
+<ol class="clips" data-tools="merge"></ol>
 <video class="source" controls preload="metadata" data-tools="trim gif" hidden></video>
 <div class="preview-box" hidden><canvas class="preview" aria-label="Preview"></canvas></div>
 <div class="settings">
-<label data-tools="convert trim rotate crop speed audio compress gif-to-video"><span>Format</span><select class="format"><optgroup label="Video"><option value="mp4">MP4</option><option value="mov">MOV</option><option value="webm">WebM</option><option value="mkv">MKV</option></optgroup><optgroup label="Audio only"><option value="m4a">M4A</option><option value="weba">WebM audio</option><option value="wav">WAV</option></optgroup></select></label>
+<label data-tools="convert trim rotate crop speed audio compress gif-to-video merge burn-subtitles"><span>Format</span><select class="format"><optgroup label="Video"><option value="mp4">MP4</option><option value="mov">MOV</option><option value="webm">WebM</option><option value="mkv">MKV</option></optgroup><optgroup label="Audio only"><option value="m4a">M4A</option><option value="weba">WebM audio</option><option value="wav">WAV</option></optgroup></select></label>
 <label data-tools="convert"><span>Resolution</span><select class="resolution"></select></label>
 <label data-tools="convert"><span>Frame rate</span><select class="fps"></select></label>
 <label data-tools="convert"><span>Audio</span><select class="audio"></select></label>
@@ -843,6 +1007,13 @@
 <label data-tools="speed" class="check"><input class="reverse" type="checkbox"><span>Play backwards</span></label>
 <label data-tools="speed" class="check"><input class="keep-pitch" type="checkbox" checked><span>Keep the voice's pitch</span></label>
 <label data-tools="speed" class="check"><input class="smooth" type="checkbox" checked><span>Smooth slow motion</span></label>
+<label data-tools="extract-subtitles"><span>Subtitle track</span><select class="sub-track"></select></label>
+<label data-tools="extract-subtitles"><span>Save as</span><select class="sub-format"><option value="srt">SRT (.srt)</option><option value="vtt">WebVTT (.vtt)</option></select></label>
+<label data-tools="burn-subtitles"><span>Subtitles</span><select class="burn-source"><option value="file">From a subtitle file</option></select></label>
+<label data-tools="burn-subtitles"><span>Subtitle file</span><input class="sub-file" type="file" accept=".srt,.vtt,.ass,.ssa,text/vtt,application/x-subrip"></label>
+<label data-tools="burn-subtitles"><span>Size</span><select class="sub-size"><option value="small">Small</option><option value="medium" selected>Medium</option><option value="large">Large</option></select></label>
+<label data-tools="burn-subtitles"><span>Place</span><select class="sub-place"><option value="bottom">Bottom</option><option value="top">Top</option></select></label>
+<label data-tools="burn-subtitles"><span>Look</span><select class="sub-look"><option value="outline">White with a black edge</option><option value="box">White on a dark box</option></select></label>
 <label data-tools="audio"><span>Soundtrack</span><select class="soundtrack"><option value="keep">Keep it</option><option value="replace">Replace it with a file</option><option value="remove">Remove it</option></select></label>
 <label data-tools="audio"><span>New soundtrack</span><input class="music-file" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.oga,.opus,.flac,.weba"></label>
 <label data-tools="audio" class="check"><input class="loop-music" type="checkbox" checked><span>Repeat it to fill the video</span></label>
@@ -850,7 +1021,7 @@
 <label data-tools="audio"><span>Volume</span><select class="volume"><option value="-12">Down 12 dB</option><option value="-6">Down 6 dB</option><option value="-3">Down 3 dB</option><option value="0" selected>No change</option><option value="3">Up 3 dB</option><option value="6">Up 6 dB</option><option value="12">Up 12 dB</option></select></label>
 </div>
 <p class="plan" aria-live="polite"></p>
-<div class="buttons" data-tools="convert trim rotate compress gif gif-to-video crop speed audio"><button type="button" class="convert">Remove Metadata</button></div>
+<div class="buttons" data-tools="convert trim rotate compress gif gif-to-video crop speed audio merge extract-subtitles burn-subtitles"><button type="button" class="convert">Remove Metadata</button></div>
 <div class="progress" hidden>
 <progress value="0" max="1"></progress>
 <span class="progress-text" aria-live="polite"></span>
@@ -861,6 +1032,7 @@
 <p class="result-text" aria-live="polite"></p>
 <video class="output" controls preload="metadata"></video>
 <img class="output" alt="The new picture" hidden>
+<pre class="output-text" hidden></pre>
 <div class="actions">
 <label class="name-box"><span>File name</span><input class="name" type="text" spellcheck="false"></label>
 <button type="button" class="download">Download</button>
@@ -901,6 +1073,12 @@ video, img.output { width:100%; max-height:28rem; background-color:#000; border-
 .preview-box { display:flex; justify-content:center; background-color:#000; border-radius:var(--corners, 3px); padding:var(--padding, 0.5rem); }
 canvas.preview { max-width:100%; max-height:24rem; }
 .result-text { margin:0; }
+pre.output-text { margin:0; max-height:24rem; overflow:auto; padding:var(--padding, 0.5rem); border-radius:var(--corners, 3px); background-color:color-mix(in srgb, currentColor 6%, transparent); font-family:var(--font-family-mono, monospace); font-size:0.9em; white-space:pre-wrap; }
+ol.clips { margin:0; padding-left:1.6em; display:flex; flex-direction:column; gap:0.3rem; }
+ol.clips li { display:flex; flex-wrap:wrap; align-items:center; gap:0.3rem 0.6rem; }
+.clip-name { font-weight:bold; }
+.clip-facts { flex:1 1 12rem; opacity:0.85; }
+ol.clips button { padding:0.15em 0.6em; }
 .actions { display:flex; flex-wrap:wrap; align-items:end; gap:var(--padding, 0.5rem); }
 .name-box { flex:0 1 18rem; }
 </style>

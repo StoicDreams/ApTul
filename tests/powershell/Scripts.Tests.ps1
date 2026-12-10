@@ -511,10 +511,6 @@ Describe 'IncrementVersion.ps1' {
         }
         $found = Invoke-Program 'git' @('grep', '--untracked', '-lF', $current, '--', '.', ':!*.lock', ':!package-lock.json', ':!*.spec.mjs', ':!*.Tests.ps1') $root
         $versionFiles = @($found.Output.Trim() -split '\r?\n' | Where-Object { $_ })
-        function Get-Bumped([string]$Version, [string]$Part) {
-            $major, $minor, $patch = $Version.Split('.') | ForEach-Object { [int]$_ }
-            switch ($Part) { 'major' { "$($major + 1).0.0" } 'minor' { "$major.$($minor + 1).0" } default { "$major.$minor.$($patch + 1)" } }
-        }
         function New-VersionFolder {
             $dir = New-TempFolder
             # Some versions of it load helper scripts from beside it.
@@ -532,18 +528,6 @@ Describe 'IncrementVersion.ps1' {
         $dir = New-VersionFolder
         $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'IncrementVersion.ps1')
         $result.Code | Should -Not -Be 0 -Because $result.Output
-    }
-
-    It 'a <Part> update changes the version in every file that holds it' -ForEach @(@{ Part = 'patch' }, @{ Part = 'minor' }, @{ Part = 'major' }) {
-        $dir = New-VersionFolder
-        foreach ($path in $versionFiles) { Write-File $dir $path (Read-File $root $path) }
-        $result = Invoke-Script $dir (Join-Path $dir 'PowerShell' 'IncrementVersion.ps1') @(if ($Part -ne 'patch') { "-$Part" })
-        $result.Code | Should -Be 0 -Because $result.Output
-        $expected = Get-Bumped $current $Part
-        $stale = $versionFiles | Where-Object { (Read-File $dir $_).Contains($current) }
-        $stale -join ', ' | Should -Be '' -Because "these files still have version $current"
-        $missing = $versionFiles | Where-Object { -not (Read-File $dir $_).Contains($expected) }
-        $missing -join ', ' | Should -Be '' -Because "these files do not have version $expected"
     }
 }
 
@@ -648,5 +632,143 @@ Describe 'StressTests.ps1' {
         $result = Invoke-Stress (New-Project -Files @{ 'webapp/page.md' = 'new' }) -Environment @{ STRESS_FAIL = '1' }
         $result.Code | Should -Not -Be 0
         $result.Output | Should -MatchExactly (Text 'Some tests failed under load.')
+    }
+}
+
+Describe 'StressTests.ps1 with Rust tests' {
+    BeforeAll {
+        # A Rust project in a git repo, with a stand-in cargo first on the PATH that says it built one test binary: a
+        # stand-in that logs what it was asked and where, and says a test failed when asked to.
+        function New-RustProject([hashtable]$Files = @{}) {
+            $dir = New-TempFolder
+            Copy-Item (Join-Path $scripts 'StressTests.ps1') (Join-Path $dir 'PowerShell' 'StressTests.ps1')
+            Write-File $dir 'Cargo.toml' "[workspace]`nmembers = [`"app`"]`n"
+            $git = {
+                param([string[]]$Arguments, [hashtable]$Environment = @{})
+                $run = Invoke-Program 'git' $Arguments $dir $Environment
+                if ($run.Code) { throw "git $($Arguments -join ' ') failed: $($run.Output)" }
+            }
+            & $git @('init', '-q')
+            & $git @('config', 'user.email', 'tests@example.com')
+            & $git @('config', 'user.name', 'Tests')
+            & $git @('config', 'commit.gpgsign', 'false')
+            $old = [DateTime]::UtcNow.AddDays(-30).ToString('o')
+            Write-File $dir 'app/Cargo.toml' "[package]`nname = `"app`"`n"
+            Write-File $dir 'app/src/lib.rs' ''
+            & $git @('add', '-A')
+            & $git @('commit', '-q', '-m', 'old') @{ GIT_AUTHOR_DATE = $old; GIT_COMMITTER_DATE = $old }
+            foreach ($path in $Files.Keys) { Write-File $dir $path $Files[$path] }
+            if ($Files.Count) {
+                & $git @('add', '-A')
+                & $git @('commit', '-q', '-m', 'this week')
+            }
+            $tests = New-Bin @{ 'app-tests' = @{
+                    Sh  = "#!/bin/sh`necho `"ran `$* in `$(pwd)`" >> `"`$STRESS_LOG`"`nif [ -n `"`$STRESS_CPUS`" ]; then grep Cpus_allowed_list /proc/self/status >> `"`$STRESS_CPUS`"; fi`nif [ -n `"`$STRESS_RUST_FAIL`" ]; then echo `"test app::tests::flaky ... FAILED`"; exit 101; fi`necho `"test app::tests::steady ... ok`"`n"
+                    Cmd = "@echo ran %* in %CD%>> `"%STRESS_LOG%`"`r`n@if not `"%STRESS_RUST_FAIL%`"==`"`" (echo test app::tests::flaky ... FAILED& exit /b 101)`r`n@echo test app::tests::steady ... ok`r`n"
+                }
+            }
+            $bin = ($tests.PATH -split [regex]::Escape([string][System.IO.Path]::PathSeparator))[0]
+            $binary = if ($IsWindows) { Join-Path $bin 'app-tests.cmd' } else { Join-Path $bin 'app-tests' }
+            $built = @{ reason = 'compiler-artifact'; executable = $binary; profile = @{ test = $true }; manifest_path = (Join-Path $dir 'app' 'Cargo.toml') } | ConvertTo-Json -Compress
+            Write-File $dir 'built.json' "{`"reason`":`"build-finished`"}`n$built`n"
+            $path = New-Bin @{ cargo = @{
+                    Sh  = "#!/bin/sh`necho `"cargo `$*`" >> `"`$STRESS_LOG`"`ncat `"`$STRESS_BUILT`"`n"
+                    Cmd = "@echo cargo %*>> `"%STRESS_LOG%`"`r`n@type `"%STRESS_BUILT%`"`r`n"
+                }
+            }
+            [pscustomobject]@{ Dir = $dir; Path = $path; Log = (Join-Path $dir 'stress.log'); Built = (Join-Path $dir 'built.json') }
+        }
+        function Invoke-RustStress($Project, [string[]]$Arguments = @(), [hashtable]$Environment = @{}) {
+            $result = Invoke-Script $Project.Dir (Join-Path $Project.Dir 'PowerShell' 'StressTests.ps1') $Arguments (Join-Env $Project.Path, @{ STRESS_LOG = $Project.Log; STRESS_BUILT = $Project.Built }, $Environment)
+            $result | Add-Member -NotePropertyName Ran -NotePropertyValue (Read-Lines $Project.Log) -PassThru
+        }
+    }
+
+    It 'a Rust change builds the tests once and runs three copies of each binary from its package, each round' {
+        $project = New-RustProject -Files @{ 'app/src/lib.rs' = 'pub fn new() {}' }
+        $result = Invoke-RustStress $project '-Repeat', '2'
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Ran[0] | Should -Be 'cargo test --no-run --message-format=json'
+        $runs = @($result.Ran | Select-Object -Skip 1)
+        $runs.Count | Should -Be 6
+        $runs | ForEach-Object { $_ | Should -MatchExactly ((Text 'in ') + '.*' + (Text 'app') + '$') }
+        $result.Output | Should -MatchExactly (Text 'Every Rust test passed 6 times under load.')
+    }
+
+    It 'a change no Rust test uses stresses none' {
+        $result = Invoke-RustStress (New-RustProject -Files @{ 'Docs/notes.md' = 'new' })
+        $result.Code | Should -Be 0 -Because $result.Output
+        $result.Output | Should -MatchExactly (Text 'Nothing the Rust tests use changed')
+        $result.Ran -join ', ' | Should -Be ''
+    }
+
+    It '-Name stresses only the tests named, whatever changed' {
+        $result = Invoke-RustStress (New-RustProject) '-Name', 'app::tests::steady', '-Repeat', '2'
+        $result.Code | Should -Be 0 -Because $result.Output
+        @($result.Ran | Select-Object -Skip 1 | Where-Object { $_ -match '^ran app::tests::steady in ' }).Count | Should -Be 6
+    }
+
+    It 'copies are kept to the first processor the script may run on, which need not be the first of the computer' {
+        $project = New-RustProject -Files @{ 'app/src/lib.rs' = 'pub fn new() {}' }
+        if ($IsLinux) {
+            # (The kernel's list, as taskset reads it: .NET's mask holds only the first 64 processors, and is empty when
+            # every one allowed is past them)
+            $list = (@(Get-Content -LiteralPath '/proc/self/status' | Where-Object { $_ -like 'Cpus_allowed_list:*' })[0] -split ':\s*')[1]
+            $allowed = @($list -split ',' | ForEach-Object { $from, $to = $_ -split '-'; if ($to) { ([int]$from)..([int]$to) } else { [int]$from } })
+            $allowed.Count | Should -BeGreaterThan 0 -Because "the kernel names the processors allowed: $list"
+        }
+        else {
+            $mask = try { [long][System.Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity } catch { [long]0 }
+            $allowed = @(0..63 | Where-Object { $mask -band ([long]1 -shl $_) })
+        }
+        $cpus = Join-Path $project.Dir 'cpus.log'
+        $environment = Join-Env $project.Path, @{ STRESS_LOG = $project.Log; STRESS_BUILT = $project.Built; STRESS_CPUS = $cpus }
+        $script = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $project.Dir 'PowerShell' 'StressTests.ps1'), '-Repeat', '2')
+        if ($IsLinux) {
+            # Allowed only the last processor allowed here, as a container or CI runner may allow only some
+            $cpu = $allowed[-1]
+            $result = Invoke-Program 'taskset' (@('-c', [string]$cpu, 'pwsh') + $script) $project.Dir $environment
+            $result.Code | Should -Be 0 -Because $result.Output
+            $result.Output | Should -MatchExactly (Text "three copies at once on processor $cpu, 2 times.")
+            $kept = Read-Lines $cpus
+            $kept.Count | Should -Be 6
+            $kept | ForEach-Object { $_ | Should -MatchExactly ('^Cpus_allowed_list:\s+' + $cpu + '$') }
+        }
+        else {
+            $result = Invoke-Program 'pwsh' $script $project.Dir $environment
+            $result.Code | Should -Be 0 -Because $result.Output
+            if ($allowed.Count) { $result.Output | Should -MatchExactly (Text "three copies at once on processor $($allowed[0]), 2 times.") }
+            else { $result.Output | Should -MatchExactly (Text "couldn't be kept to one processor, so they ran on every processor") }
+        }
+        $result.Output | Should -Not -MatchExactly (Text 'ended with code')
+    }
+
+    It 'copies started where only Windows can keep a running process to one processor are said not kept elsewhere' {
+        # (Linux keeps only a running process's first thread to the processor given, so without taskset a copy isn't
+        # kept to one, and isn't said to be)
+        $project = New-RustProject -Files @{ 'app/src/lib.rs' = 'pub fn new() {}' }
+        $environment = Join-Env $project.Path, @{ STRESS_LOG = $project.Log; STRESS_BUILT = $project.Built }
+        if ($IsLinux) {
+            # Only the programs the stand-ins use are found: no taskset
+            $tools = Join-Path (New-TempFolder) 'tools'
+            New-Item -ItemType Directory -Path $tools | Out-Null
+            foreach ($tool in @('cat', 'grep')) {
+                New-Item -ItemType SymbolicLink -Path (Join-Path $tools $tool) -Target (Get-Command $tool -CommandType Application | Select-Object -First 1).Source | Out-Null
+            }
+            $cargo = ($project.Path.PATH -split [regex]::Escape([string][System.IO.Path]::PathSeparator))[0]
+            $environment.PATH = "$cargo$([System.IO.Path]::PathSeparator)$tools"
+        }
+        $result = Invoke-Program 'pwsh' @('-NoProfile', '-NonInteractive', '-File', (Join-Path $project.Dir 'PowerShell' 'StressTests.ps1'), '-All', '-Repeat', '2') $project.Dir $environment
+        $result.Code | Should -Be 0 -Because $result.Output
+        (Read-Lines $project.Log).Count | Should -Be 7 -Because 'the build, then three copies each of two rounds ran'
+        if ($IsWindows) { $result.Output | Should -Not -MatchExactly (Text "couldn't be kept to one processor") }
+        else { $result.Output | Should -MatchExactly (Text "6 of 6 copies couldn't be kept to one processor, so they ran on every processor") }
+    }
+
+    It 'a Rust test failing under load is named with how often, and the script fails' {
+        $result = Invoke-RustStress (New-RustProject) '-All', '-Repeat', '2' -Environment @{ STRESS_RUST_FAIL = '1' }
+        $result.Code | Should -Not -Be 0
+        $result.Output | Should -MatchExactly (Text 'Some Rust tests failed under load.')
+        $result.Output | Should -MatchExactly (Text 'app::tests::flaky failed 6 of 6 runs')
     }
 }

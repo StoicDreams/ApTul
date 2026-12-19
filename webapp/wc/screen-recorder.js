@@ -261,6 +261,9 @@ video { width:100%; max-height:28rem; background-color:#000; border-radius:var(-
 .result { display:flex; flex-direction:column; gap:var(--padding, 0.5rem); }
 .result-text { margin:0; }
 .name-box { flex:0 1 18rem; }
+/* The native look ignores the background on some systems, such as WebKitGTK, leaving light text on a light box. */
+select { appearance:none; -webkit-appearance:none; cursor:pointer; background-image:linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%); background-position:right calc(0.5em + 5px) center, right 0.5em center; background-size:5px 5px; background-repeat:no-repeat; padding-right:calc(1em + 10px); }
+select option, select optgroup { color:#000; background-color:#fff; }
 </style>
 `
     });

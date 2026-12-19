@@ -335,6 +335,9 @@ figcaption .size { font-weight:normal; opacity:0.85; margin-left:0.4rem; }
 .labels label { flex:1 1 16rem; }
 .labels input { font:inherit; color:inherit; background-color:color-mix(in srgb, currentColor 8%, transparent); border:1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius:var(--corners, 3px); padding:0.35em 0.5em; }
 .hint { flex-basis:100%; margin:0; font-size:0.9em; opacity:0.85; }
+/* The native look ignores the background on some systems, such as WebKitGTK, leaving light text on a light box. */
+select { appearance:none; -webkit-appearance:none; cursor:pointer; background-image:linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%); background-position:right calc(0.5em + 5px) center, right 0.5em center; background-size:5px 5px; background-repeat:no-repeat; padding-right:calc(1em + 10px); }
+select option, select optgroup { color:#000; background-color:#fff; }
 </style>
 `
     });

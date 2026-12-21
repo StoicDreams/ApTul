@@ -126,18 +126,18 @@
             t._download = q('button.download');
             t._file.addEventListener('change', ev => {
                 ev.stopPropagation();
-                if (t._file.files && t._file.files.length) t._tool === 'merge' ? t.addClips([...t._file.files]) : t.load(t._file.files[0]);
+                if (t._file.files?.length) t._tool === 'merge' ? t.addClips([...t._file.files]) : t.load(t._file.files[0]);
                 t._file.value = '';
             });
             // Dropped files are handled here rather than by app-file-drop, which reads the whole file into memory.
             let depth = 0;
             t._drop.addEventListener('dragenter', ev => {
-                if (!ev.dataTransfer || !ev.dataTransfer.types.includes('Files')) return;
+                if (!ev.dataTransfer?.types.includes('Files')) return;
                 ev.preventDefault();
                 if (depth++ === 0) t._drop.setAttribute('dragging', '');
             });
             t._drop.addEventListener('dragover', ev => {
-                if (!ev.dataTransfer || !ev.dataTransfer.types.includes('Files')) return;
+                if (!ev.dataTransfer?.types.includes('Files')) return;
                 ev.preventDefault();
                 ev.dataTransfer.dropEffect = 'copy';
             });
@@ -145,7 +145,7 @@
                 if (depth > 0 && --depth === 0) t._drop.removeAttribute('dragging');
             });
             t._drop.addEventListener('drop', ev => {
-                const files = ev.dataTransfer && ev.dataTransfer.files ? [...ev.dataTransfer.files] : [];
+                const files = ev.dataTransfer?.files ? [...ev.dataTransfer.files] : [];
                 if (!files.length) return;
                 ev.preventDefault();
                 depth = 0;
@@ -156,7 +156,7 @@
             t._clipList.addEventListener('click', ev => {
                 const button = ev.target.closest('button[data-move]');
                 if (!button || t._busy) return;
-                const i = parseInt(button.dataset.index), move = button.dataset.move;
+                const i = parseInt(button.dataset.index, 10), move = button.dataset.move;
                 const clips = t._clips;
                 if (move === 'remove') clips.splice(i, 1);
                 else {
@@ -282,7 +282,7 @@
                 t._setStatus('');
             } catch (ex) {
                 if (run !== t._run) return;
-                t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
+                t._setStatus(`${ex?.message ? ex.message : ex}`, 'danger');
             }
         },
         /** Read videos to join, and add them to the end of the list. */
@@ -302,7 +302,7 @@
                 }
                 t._setStatus('');
             } catch (ex) {
-                if (run === t._run) t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
+                if (run === t._run) t._setStatus(`${ex?.message ? ex.message : ex}`, 'danger');
             }
             t._showClips();
         },
@@ -349,7 +349,7 @@
             const v = V();
             const { file, seconds, video, audio, metadata, format, label } = t._source;
             const facts = [label, v.formatBytes(file.size), v.formatTime(seconds)];
-            if (t._source.skipped && t._source.skipped.length) facts.push(`left out: ${t._source.skipped.join('; ')}`);
+            if (t._source.skipped?.length) facts.push(`left out: ${t._source.skipped.join('; ')}`);
             if (video) facts.push(`${video.shownWidth} × ${video.shownHeight} ${v.codecName(video.codecString)} video${video.rotation ? `, turned ${video.rotation}°` : ''}`);
             if (audio) facts.push(`${v.channelName(audio.channels)} ${v.codecName(audio.codecString)} audio, ${Math.round(audio.sampleRate)} Hz`);
             else facts.push('no audio');
@@ -402,8 +402,8 @@
                 const widths = [240, 320, 480, 640, 800].filter(w => w < video.shownWidth);
                 t._gifWidth.replaceChildren(...widths.map(w => webui.create('option', { value: `${w}`, text: `${w} pixels wide` })), webui.create('option', { value: '0', text: `Original (${video.shownWidth} wide)` }));
                 t._gifWidth.value = widths.includes(480) ? '480' : widths.length ? `${widths[widths.length - 1]}` : '0';
-                for (const option of t._gifFps.querySelectorAll('option')) option.disabled = parseInt(option.value) > Math.round(video.fps || 30);
-                if (t._gifFps.selectedOptions[0] && t._gifFps.selectedOptions[0].disabled) t._gifFps.value = [...t._gifFps.options].reverse().find(o => !o.disabled).value;
+                for (const option of t._gifFps.querySelectorAll('option')) option.disabled = parseInt(option.value, 10) > Math.round(video.fps || 30);
+                if (t._gifFps.selectedOptions[0]?.disabled) t._gifFps.value = [...t._gifFps.options].reverse().find(o => !o.disabled).value;
             }
             // Subtitle tracks, for extracting or burning in.
             const subs = t._source.subtitles || [];
@@ -440,7 +440,7 @@
             const video = t._source.video;
             const base = video.rotation || 0;
             if (t._tool === 'rotate') {
-                const turn = (base + parseInt(t._turn.value)) % 360;
+                const turn = (base + parseInt(t._turn.value, 10)) % 360;
                 const flip = t._flip.value;
                 const [w, h] = turn % 180 ? [video.codedHeight, video.codedWidth] : [video.codedWidth, video.codedHeight];
                 return { turn, flipH: flip === 'h', flipV: flip === 'v', width: V().even(w), height: V().even(h) };
@@ -480,7 +480,7 @@
             if (tool === 'gif-to-video') {
                 const g = t._gif;
                 const format = t._format.value === 'webm' ? 'webm' : 'mp4';
-                const loops = parseInt(t._loops.value) || 1;
+                const loops = parseInt(t._loops.value, 10) || 1;
                 const text = `This will make a ${v.even(g.width)} × ${v.even(g.height)} ${format === 'webm' ? 'WebM (VP9)' : 'MP4 (H.264)'} video of the GIF${loops > 1 ? `, played ${loops} times` : ''}. Videos are usually far smaller than GIFs, and play everywhere.`;
                 return { plan: { format, gif: { format, loops, background: t._background.value } }, button: 'Make Video', text };
             }
@@ -498,7 +498,7 @@
             const steps = [];
             const reasons = [];
             const notes = [];
-            let error = '';
+            const error = '';
             let button = 'Convert';
             // The audio, kept as it is where the format can hold it.
             const keepAudio = (extra = {}) => {
@@ -525,10 +525,10 @@
             };
             switch (tool) {
                 case 'convert': {
-                    const height = s.video && !audioOnly ? parseInt(t._resolution.value) || 0 : 0;
+                    const height = s.video && !audioOnly ? parseInt(t._resolution.value, 10) || 0 : 0;
                     const fps = s.video && !audioOnly ? parseFloat(t._fps.value) || 0 : 0;
                     const double = !!s.video && !audioOnly && t._fps.value === 'double';
-                    const channels = !s.audio || t._audio.value === 'keep' ? 0 : t._audio.value === 'none' ? -1 : parseInt(t._audio.value);
+                    const channels = !s.audio || t._audio.value === 'keep' ? 0 : t._audio.value === 'none' ? -1 : parseInt(t._audio.value, 10);
                     if (s.video && !audioOnly) {
                         const upscale = height > Math.min(s.video.codedWidth, s.video.codedHeight);
                         if (height || fps || double) {
@@ -583,7 +583,7 @@
                     break;
                 }
                 case 'rotate': {
-                    const turn = parseInt(t._turn.value);
+                    const turn = parseInt(t._turn.value, 10);
                     const flip = t._flip.value;
                     if (!turn && flip === 'none') return { error: 'Choose a way to turn or flip the video.' };
                     const lossless = t._turnMethod.value === 'lossless' && flip === 'none' && holds('video', s.video);
@@ -637,7 +637,7 @@
                     if (soundtrack === 'remove') {
                         steps.push('remove the audio');
                     } else if (soundtrack === 'replace') {
-                        const music = t._musicFile.files && t._musicFile.files[0];
+                        const music = t._musicFile.files?.[0];
                         if (!music) return { error: 'Choose an audio file for the new soundtrack.' };
                         plan.audio = { action: format === 'wav' ? 'pcm' : 'encode', channels: 2, encodeAs: audioAs, gainDb, normalize, music, loop: t._loopMusic.checked, fadeOut: true };
                         steps.push(`replace the audio with ${music.name}${t._loopMusic.checked ? ', repeated to fill the video' : ''}, faded out at the end`);
@@ -673,17 +673,17 @@
                     break;
                 }
                 case 'extract-subtitles': {
-                    const track = (s.subtitles || [])[parseInt(t._subTrack.value)];
+                    const track = (s.subtitles || [])[parseInt(t._subTrack.value, 10)];
                     if (!track) return { error: 'This video has no subtitle tracks. Subtitles shown as part of the picture can\'t be taken out.' };
                     if (!Subs().readable(track)) return { error: 'This track holds subtitles as pictures (such as DVD or Blu-ray subtitles), which can\'t be saved as text.' };
                     const as = t._subFormat.value === 'vtt' ? 'WebVTT' : 'SRT';
-                    return { plan: { extract: { track, format: t._subFormat.value } }, button: 'Extract Subtitles', text: `This will save the subtitles of ${Subs().trackName(track, parseInt(t._subTrack.value) + 1).replace(/^Track \d+/, 'this track').replace(/:.*$/, '')} as ${as}. The video isn't changed.` };
+                    return { plan: { extract: { track, format: t._subFormat.value } }, button: 'Extract Subtitles', text: `This will save the subtitles of ${Subs().trackName(track, parseInt(t._subTrack.value, 10) + 1).replace(/^Track \d+/, 'this track').replace(/:.*$/, '')} as ${as}. The video isn't changed.` };
                 }
                 case 'burn-subtitles': {
                     const fromFile = t._burnSource.value === 'file';
-                    const file = t._subFile.files && t._subFile.files[0];
+                    const file = t._subFile.files?.[0];
                     if (fromFile && !file) return { error: 'Choose a subtitle file (SRT, VTT, ASS, or SSA) to burn into the video.' };
-                    const track = fromFile ? null : (s.subtitles || [])[parseInt(t._burnSource.value)];
+                    const track = fromFile ? null : (s.subtitles || [])[parseInt(t._burnSource.value, 10)];
                     if (track && !Subs().readable(track)) return { error: 'This track holds subtitles as pictures, which can\'t be drawn again.' };
                     plan.video = { action: 'encode', encodeAs: videoAs };
                     plan.burn = { file, track, style: { size: t._subSize.value, place: t._subPlace.value, look: t._subLook.value } };
@@ -696,9 +696,9 @@
                     const range = t._range();
                     if (range.error) return { error: range.error };
                     const seconds = (range.end - range.start) / 1e6;
-                    const fps = parseInt(t._gifFps.value);
+                    const fps = parseInt(t._gifFps.value, 10);
                     if (seconds * fps > 1500) return { error: `That's ${Math.round(seconds * fps)} frames. Choose a part of ${Math.floor(1500 / fps)} seconds or less, or fewer frames a second.` };
-                    const width = parseInt(t._gifWidth.value) || s.video.shownWidth;
+                    const width = parseInt(t._gifWidth.value, 10) || s.video.shownWidth;
                     const height = Math.round(width * s.video.shownHeight / s.video.shownWidth);
                     const webp = t._gifFormat.value === 'webp';
                     plan.animation = { range, fps, width, format: webp ? 'webp' : 'gif', loops: 0 };
@@ -768,7 +768,7 @@
         _showPlan() {
             const t = this;
             t._showChoices();
-            if (!t._source && !t._gif && !(t._clips && t._clips.length)) return;
+            if (!t._source && !t._gif && !t._clips?.length) return;
             if (t._tool === 'frames') {
                 t._plan.textContent = 'Pick a moment with the slider or type its time, then save that frame, or a contact sheet of pictures from all through the video.';
                 return;
@@ -783,7 +783,7 @@
         async _updatePreview() {
             const t = this;
             const crop = t._tool === 'crop', frames = t._tool === 'frames';
-            t._previewBox.hidden = !(crop || frames) || !t._source || !t._source.video;
+            t._previewBox.hidden = !(crop || frames) || !t._source?.video;
             if (t._previewBox.hidden) return;
             const v = V();
             const time = frames ? Math.round(parseFloat(t._frameTime.value) * 1e6) : Math.round(t._source.seconds * 5e5);
@@ -812,7 +812,7 @@
                     c.getContext('2d').drawImage(picture, 0, 0);
                     if (frames) t._frameClock.value = v.formatClock(t._shot.at / 1e6);
                 } catch (ex) {
-                    if (ask === t._previewAsk && ex !== v.cancelledError) t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
+                    if (ask === t._previewAsk && ex !== v.cancelledError) t._setStatus(`${ex?.message ? ex.message : ex}`, 'danger');
                 }
             })();
             await t._previewBusy;
@@ -832,18 +832,18 @@
                 const { blob, kind, ext, name } = await task(job);
                 t._show(blob, kind, ext, name, performance.now() - started);
             } catch (ex) {
-                t._setStatus(`${ex && ex.message ? ex.message : ex}`, ex === V().cancelledError ? 'info' : 'danger');
+                t._setStatus(`${ex?.message ? ex.message : ex}`, ex === V().cancelledError ? 'info' : 'danger');
             } finally {
                 t._busy = false;
                 for (const b of [t._convert, t._saveFrame, t._makeSheet]) b.disabled = false;
                 t._progressBox.hidden = true;
-                if (t._decided && t._decided.error) t._convert.disabled = true;
+                if (t._decided?.error) t._convert.disabled = true;
             }
         },
         /** Make the new file with the chosen settings, then show it. */
         async convert() {
             const t = this;
-            if ((!t._source && !t._gif && !(t._clips && t._clips.length)) || t._busy) return;
+            if ((!t._source && !t._gif && !t._clips?.length) || t._busy) return;
             const decided = t._decide();
             if (decided.error) return t._setStatus(decided.error, 'danger');
             const v = V();
@@ -874,7 +874,7 @@
                     return { blob, kind: 'image', ext: plan.animation.format };
                 }
                 const source = t._source;
-                if (plan.audio && plan.audio.music) plan.audio.replace = await v.decodeAudioFile(plan.audio.music, plan.audio.channels);
+                if (plan.audio?.music) plan.audio.replace = await v.decodeAudioFile(plan.audio.music, plan.audio.channels);
                 let blob = await v.convert(source, plan, job);
                 // A set size: made again, a little smaller each time, until it fits.
                 for (let tries = 0; plan.bytes && blob.size > plan.bytes && tries < 2; tries++) {
@@ -907,7 +907,7 @@
             const t = this;
             if (!t._source || t._busy) return;
             const v = V();
-            const [columns, rows] = t._sheet.value.split('x').map(n => parseInt(n));
+            const [columns, rows] = t._sheet.value.split('x').map(n => parseInt(n, 10));
             const type = t._imageType.value;
             await t._work('Making the contact sheet...', async job => {
                 const canvas = await v.contactSheet(t._source, { columns, rows }, job);
@@ -949,7 +949,7 @@
             const t = this;
             if (!t.output) return;
             const typed = `${t._outputName || t._name.value || ''}`.trim();
-            const base = typed.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(mp4|mov|m4v|webm|mkv|m4a|wav|ts|mts|m2ts|gif|png|jpg|webp|srt|vtt)$/i, '') || 'video';
+            const base = typed.replace(/[\\/:*?"<>|\p{Cc}]+/gu, '-').replace(/\.(mp4|mov|m4v|webm|mkv|m4a|wav|ts|mts|m2ts|gif|png|jpg|webp|srt|vtt)$/i, '') || 'video';
             const suffix = t._outputName ? '' : (t._tool === 'speed' ? (t._reverse.checked ? '-reversed' : `-${t._speed.value}x`) : SUFFIX[t._tool] || '');
             const link = webui.create('a', { href: t._outputUrl, download: `${base}${base.endsWith(suffix) ? '' : suffix}.${t._outputExt}` });
             document.body.appendChild(link);

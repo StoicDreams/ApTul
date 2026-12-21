@@ -25,7 +25,7 @@ test('generates the number asked for, all unique', async ({ page }) => {
     await expect.poll(async () => (await outputText(tool(page))).split('\n').length).toBe(50);
     const list = (await outputText(tool(page))).split('\n');
     expect(new Set(list).size).toBe(50);
-    list.forEach(uuid => expect(uuid).toMatch(V4));
+    list.forEach(uuid => { expect(uuid).toMatch(V4); });
 });
 
 test('version 7 UUIDs start with the current time and sort in order', async ({ page }) => {
@@ -34,7 +34,7 @@ test('version 7 UUIDs start with the current time and sort in order', async ({ p
     await choose(tool(page), 'Version', '7');
     await expect.poll(async () => (await outputText(tool(page))).split('\n').length).toBe(20);
     const list = (await outputText(tool(page))).split('\n');
-    list.forEach(uuid => expect(uuid).toMatch(V7));
+    list.forEach(uuid => { expect(uuid).toMatch(V7); });
     expect([...list].sort()).toEqual(list);
     const time = parseInt(list[0].replace(/-/g, '').slice(0, 12), 16);
     expect(time).toBeGreaterThanOrEqual(before);

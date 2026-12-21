@@ -24,7 +24,7 @@
             try {
                 return JSON.parse(trimmed);
             } catch (ex) {
-                throw `This is not valid JSON: ${ex && ex.message ? ex.message : ex}`;
+                throw `This is not valid JSON: ${ex?.message ? ex.message : ex}`;
             }
         }
         // YAML is a superset of JSON, so anything else goes through the YAML parser.
@@ -47,7 +47,7 @@
             t._sampleButton = t.template.querySelector('button.sample');
             t._status = t.template.querySelector('.status');
             t._viewer = t.template.querySelector('webui-openapi');
-            t._buttons.forEach(button => button.addEventListener('click', () => t.setMode(button.dataset.mode)));
+            t._buttons.forEach(button => { button.addEventListener('click', () => t.setMode(button.dataset.mode)); });
             t._linkForm.addEventListener('submit', ev => {
                 ev.preventDefault();
                 t.loadUrl(t._url.value);
@@ -59,12 +59,12 @@
             });
             t._file.addEventListener('change', ev => {
                 ev.stopPropagation();
-                if (t._file.files && t._file.files[0]) t.loadFile(t._file.files[0]);
+                if (t._file.files?.[0]) t.loadFile(t._file.files[0]);
             });
             t._drop.addEventListener('change', ev => {
                 // The file input's own change bubbles through the drop zone too. Only handle real drops here.
                 if (ev.target !== t._drop) return;
-                const dropped = t._drop.value && t._drop.value[0];
+                const dropped = t._drop.value?.[0];
                 if (dropped) t.showText(dropped.content, dropped.name);
             });
             t._drop.addEventListener('rejected', () => t._setStatus('Drop a .json, .yaml, or .yml file.', 'danger'));
@@ -78,7 +78,7 @@
             const t = this;
             if (!MODES.includes(mode)) return;
             t._mode = mode;
-            t._buttons.forEach(button => button.setAttribute('aria-pressed', button.dataset.mode === mode ? 'true' : 'false'));
+            t._buttons.forEach(button => { button.setAttribute('aria-pressed', button.dataset.mode === mode ? 'true' : 'false'); });
             for (const [name, panel] of Object.entries(t._panels)) panel.hidden = name !== mode;
         },
         _setStatus(text, theme = 'info') {
@@ -147,7 +147,7 @@
                 doc = await parseSpec(text);
             } catch (ex) {
                 if (run !== t._run) return;
-                t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
+                t._setStatus(`${ex?.message ? ex.message : ex}`, 'danger');
                 return;
             }
             if (run !== t._run) return;

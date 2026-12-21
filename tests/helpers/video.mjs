@@ -37,16 +37,16 @@ export const READ = async (bytes) => {
 };
 
 /** The converted file, read back. */
-export const readOutput = page => tool(page).evaluate(async (el, read) => (0, eval)(`(${read})`)(new Uint8Array(await el.output.arrayBuffer())), READ.toString());
+export const readOutput = page => tool(page).evaluate(async (el, read) => new Function(`return (${read})`)()(new Uint8Array(await el.output.arrayBuffer())), READ.toString());
 /** The original file, read the same way. */
-export const readInput = page => tool(page).evaluate(async (el, read) => (0, eval)(`(${read})`)(new Uint8Array(await el._source.file.arrayBuffer())), READ.toString());
+export const readInput = page => tool(page).evaluate(async (el, read) => new Function(`return (${read})`)()(new Uint8Array(await el._source.file.arrayBuffer())), READ.toString());
 export const kinds = movie => movie.tracks.filter(t => t.kind === 'video' || t.kind === 'audio');
 export const track = (movie, kind) => movie.tracks.find(t => t.kind === kind);
 
 /** Decode the first frame of the output's video track, to prove it plays, and give its visible size. */
 export const firstFrameSize = page => tool(page).evaluate(async (el, read) => {
     const bytes = new Uint8Array(await el.output.arrayBuffer());
-    const out = await (0, eval)(`(${read})`)(bytes);
+    const out = await new Function(`return (${read})`)()(bytes);
     const video = out.movie.tracks.find(t => t.kind === 'video');
     const samples = out.movie.docType ? await webui.worker.mkv_samples(video.index) : await (async () => {
         const view = new DataView(bytes.buffer);
@@ -74,7 +74,7 @@ export const firstFrameSize = page => tool(page).evaluate(async (el, read) => {
  */
 export const outputRows = (page, y) => tool(page).evaluate(async (el, [read, y]) => {
     const bytes = new Uint8Array(await el.output.arrayBuffer());
-    const out = await (0, eval)(`(${read})`)(bytes);
+    const out = await new Function(`return (${read})`)()(bytes);
     const video = out.movie.tracks.find(t => t.kind === 'video');
     const view = new DataView(bytes.buffer);
     let pos = 0, moov = null;

@@ -3,8 +3,9 @@
 /** Waits up to 15 seconds, the tests' wait for a check, for `read` to give `expected`. */
 async function waitFor(read, expected) {
     const deadline = Date.now() + 15000;
-    let actual;
-    while ((actual = await read()) !== expected) {
+    for (;;) {
+        const actual = await read();
+        if (actual === expected) return;
         if (Date.now() > deadline) throw new Error(`expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
         await new Promise(done => setTimeout(done, 100));
     }

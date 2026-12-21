@@ -22,8 +22,8 @@
     const CASES = [
         ['UPPER CASE', line => line.toUpperCase()],
         ['lower case', line => line.toLowerCase()],
-        ['Title Case', line => line.toLowerCase().replace(/(^|\s)(\p{L})/gu, (m, space, letter) => space + letter.toUpperCase())],
-        ['Sentence case', line => line.toLowerCase().replace(/(^\s*|[.!?]\s+)(\p{L})/gu, (m, before, letter) => before + letter.toUpperCase())],
+        ['Title Case', line => line.toLowerCase().replace(/(^|\s)(\p{L})/gu, (_, space, letter) => space + letter.toUpperCase())],
+        ['Sentence case', line => line.toLowerCase().replace(/(^\s*|[.!?]\s+)(\p{L})/gu, (_, before, letter) => before + letter.toUpperCase())],
         ['camelCase', line => words(line).map((w, i) => i ? capitalize(w) : w.toLowerCase()).join('')],
         ['PascalCase', line => words(line).map(capitalize).join('')],
         ['snake_case', line => words(line).map(w => w.toLowerCase()).join('_')],
@@ -55,7 +55,7 @@
                 results.style.display = text ? 'flex' : 'none';
                 if (!text) return;
                 const lines = text.split('\n');
-                CASES.forEach(([, convert], i) => codes[i].setValue(lines.map(convert).join('\n')));
+                CASES.forEach(([, convert], i) => { codes[i].setValue(lines.map(convert).join('\n')); });
             };
             await Promise.all(['webui-input-message', 'app-tool-output'].map(tag => customElements.whenDefined(tag)));
             input.addEventListener('input', update);

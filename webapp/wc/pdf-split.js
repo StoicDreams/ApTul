@@ -18,8 +18,8 @@
             const match = part.match(/^(\d*)\s*(?:-|–|to)\s*(\d*)$/i) || part.match(/^(\d+)$/);
             if (!match) throw new Error(`"${part}" is not a page or range. Use numbers like 4 or 2-6.`);
             const single = match.length === 2;
-            const start = single ? parseInt(match[1]) : (match[1] ? parseInt(match[1]) : 1);
-            const end = single ? start : (match[2] ? parseInt(match[2]) : total);
+            const start = single ? parseInt(match[1], 10) : (match[1] ? parseInt(match[1], 10) : 1);
+            const end = single ? start : (match[2] ? parseInt(match[2], 10) : total);
             if (start < 1 || end < 1) throw new Error('Pages are numbered from 1.');
             if (start > end) throw new Error(`"${part}" ends before it starts.`);
             if (end > total) throw new Error(`"${part}" goes past the last page, which is page ${total}.`);

@@ -206,16 +206,16 @@
             await Promise.all(['webui-dropdown', 'webui-input-message', 'webui-button', 'webui-alert'].map(tag => customElements.whenDefined(tag)));
             showFields();
             type.addEventListener('change', () => { showFields(); schedule(); });
-            [level, security].forEach(el => el.addEventListener('change', schedule));
-            Object.values(fields).forEach(el => el.addEventListener('input', schedule));
-            [dark, light].forEach(el => el.addEventListener('input', schedule));
+            [level, security].forEach(el => { el.addEventListener('change', schedule); });
+            Object.values(fields).forEach(el => { el.addEventListener('input', schedule); });
+            [dark, light].forEach(el => { el.addEventListener('input', schedule); });
             hidden.addEventListener('change', schedule);
             svgButton.addEventListener('click', () => {
                 if (svg) save(new Blob([svg], { type: 'image/svg+xml' }), 'qr-code.svg');
             });
             /** The code as a PNG at the chosen size. */
             const pngBlob = async () => {
-                const pixels = parseInt(size.value) || 1024;
+                const pixels = parseInt(size.value, 10) || 1024;
                 const img = await svgImage(svg);
                 const canvas = document.createElement('canvas');
                 canvas.width = canvas.height = pixels;
@@ -232,7 +232,7 @@
             let copyTimer = null;
             copyButton.addEventListener('click', async () => {
                 if (!svg) return;
-                if (!navigator.clipboard || !navigator.clipboard.write || !window.ClipboardItem) {
+                if (!navigator.clipboard?.write || !window.ClipboardItem) {
                     status.setValue({ text: 'This browser cannot copy images. Use Download PNG instead.' }, 'warning');
                     return;
                 }
@@ -242,7 +242,7 @@
                     copyButton.innerText = 'Copied';
                     clearTimeout(copyTimer);
                     copyTimer = setTimeout(() => copyButton.innerText = 'Copy Image', 1500);
-                } catch (error) {
+                } catch {
                     status.setValue({ text: 'The image could not be copied. Your browser may need permission, or use Download PNG instead.' }, 'warning');
                 }
             });

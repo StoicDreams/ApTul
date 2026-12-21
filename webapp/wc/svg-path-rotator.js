@@ -10,7 +10,7 @@
     const SVG_NS = 'http://www.w3.org/2000/svg';
     function svgElement(name, attributes) {
         const el = document.createElementNS(SVG_NS, name);
-        Object.entries(attributes).forEach(([key, value]) => el.setAttribute(key, `${value}`));
+        Object.entries(attributes).forEach(([key, value]) => { el.setAttribute(key, `${value}`); });
         return el;
     }
     /**
@@ -26,7 +26,7 @@
         });
         svg.appendChild(svgElement('line', { x1: -200, y1: 0, x2: 200, y2: 0, stroke: '#ddd' }));
         svg.appendChild(svgElement('line', { x1: 0, y1: -200, x2: 0, y2: 200, stroke: '#ddd' }));
-        paths.forEach(d => svg.appendChild(svgElement('path', { d, fill: 'none', stroke, 'stroke-width': 2, opacity })));
+        paths.forEach(d => { svg.appendChild(svgElement('path', { d, fill: 'none', stroke, 'stroke-width': 2, opacity })); });
         svg.appendChild(svgElement('circle', { cx, cy, r: 3, fill: 'red' }));
         column.appendChild(svg);
         return column;
@@ -94,7 +94,7 @@
                 min: 0,
                 max: 10
             });
-            precInput.addEventListener('input', e => t.precision = parseInt(e.target.value) || 0);
+            precInput.addEventListener('input', e => t.precision = parseInt(e.target.value, 10) || 0);
             configGrid.appendChild(precInput);
             const anglesInput = webui.create('webui-input-text', {
                 label: 'Angles (Space delimited degrees)',

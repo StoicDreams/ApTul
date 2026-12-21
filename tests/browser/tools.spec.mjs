@@ -1,10 +1,8 @@
-import { join } from 'node:path';
-import { test, expect, openPage, pageReady, ROOT_FILES, readJson } from '../support/site.mjs';
+
+import { test, expect, openPage, pageReady, } from '../support/site.mjs';
 
 // The tools registry, the shared tool components, and the layout every tool page follows.
 // See Docs/tool-page-template.md.
-
-const registry = readJson(join(ROOT_FILES, 'tools.json'));
 
 /**
  * Resolves with true once the element's text becomes `text`. Start it before the click: a label such as "Copied" only
@@ -53,7 +51,6 @@ async function dropFiles(locator, files) {
     }, files);
 }
 
-const text = (name, type, value) => ({ name, type, base64: Buffer.from(value).toString('base64') });
 // A 1x1 PNG.
 const PNG = { name: 'pixel.png', type: 'image/png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==' };
 

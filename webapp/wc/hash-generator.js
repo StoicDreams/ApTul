@@ -39,7 +39,7 @@
             a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
         }
         const out = new DataView(new ArrayBuffer(16));
-        [a0, b0, c0, d0].forEach((v, i) => out.setUint32(i * 4, v, true));
+        [a0, b0, c0, d0].forEach((v, i) => { out.setUint32(i * 4, v, true); });
         return new Uint8Array(out.buffer);
     }
 
@@ -95,7 +95,7 @@
                 }
                 const upper = casing.value === 'upper';
                 results.style.display = 'flex';
-                ALGORITHMS.forEach(name => codes[name].setValue(upper ? hashes[name].toUpperCase() : hashes[name]));
+                ALGORITHMS.forEach(name => { codes[name].setValue(upper ? hashes[name].toUpperCase() : hashes[name]); });
                 const expected = (compare.value || '').trim().toLowerCase();
                 if (expected) {
                     const match = ALGORITHMS.find(name => hashes[name] === expected);

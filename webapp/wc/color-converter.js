@@ -79,7 +79,7 @@
                 return;
             }
             const list = formats(color);
-            list.forEach(([, value], i) => t._outputs[i].setValue(value));
+            list.forEach(([, value], i) => { t._outputs[i].setValue(value); });
             // The color is normalized to a plain rgba() string, so it is safe to set as a style.
             t._fill.style.backgroundColor = `rgba(${color.r}, ${color.g}, ${color.b}, ${color.a})`;
             t._fill.style.color = readableOn(color);

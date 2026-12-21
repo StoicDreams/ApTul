@@ -18,7 +18,7 @@
             const call = pending.get(id);
             if (!call) return;
             pending.delete(id);
-            if (message && message.ok) {
+            if (message?.ok) {
                 call.resolve(message.msg);
             } else {
                 call.reject(message ? message.msg : 'The worker did not return a result');

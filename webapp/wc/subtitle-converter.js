@@ -32,14 +32,14 @@
             t._download = q('button.download');
             t._file.addEventListener('change', ev => {
                 ev.stopPropagation();
-                if (t._file.files && t._file.files[0]) t.load(t._file.files[0]);
+                if (t._file.files?.[0]) t.load(t._file.files[0]);
             });
             t._drop.addEventListener('dragover', ev => {
-                if (!ev.dataTransfer || !ev.dataTransfer.types.includes('Files')) return;
+                if (!ev.dataTransfer?.types.includes('Files')) return;
                 ev.preventDefault();
             });
             t._drop.addEventListener('drop', ev => {
-                const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+                const file = ev.dataTransfer?.files?.[0];
                 if (!file) return;
                 ev.preventDefault();
                 t.load(file);
@@ -86,14 +86,14 @@
                 t._download.disabled = !moved.length;
                 t._setStatus(moved.length < cues.length ? `${cues.length - moved.length} subtitle${cues.length - moved.length === 1 ? ' was' : 's were'} moved before the start and left out.` : '');
             } catch (ex) {
-                t._setStatus(`${ex && ex.message ? ex.message : ex}`);
+                t._setStatus(`${ex?.message ? ex.message : ex}`);
             }
         },
         download() {
             const t = this;
             if (!t._output.value) return;
             const vtt = t._format.value === 'vtt';
-            const base = `${t._name.value || ''}`.trim().replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(srt|vtt|ass|ssa|txt)$/i, '') || 'subtitles';
+            const base = `${t._name.value || ''}`.trim().replace(/[\\/:*?"<>|\p{Cc}]+/gu, '-').replace(/\.(srt|vtt|ass|ssa|txt)$/i, '') || 'subtitles';
             const url = URL.createObjectURL(new Blob([t._output.value], { type: vtt ? 'text/vtt' : 'application/x-subrip' }));
             const link = webui.create('a', { href: url, download: `${base}.${vtt ? 'vtt' : 'srt'}` });
             document.body.appendChild(link);

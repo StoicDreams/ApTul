@@ -19,7 +19,8 @@ async function standInScreen(page, { refuse = false } = {}) {
                 ctx.fillStyle = '#204060';
                 ctx.fillRect(0, 0, 320, 240);
                 ctx.fillStyle = '#fff';
-                ctx.fillRect(x = (x + 4) % 272, 96, 48, 48);
+                x = (x + 4) % 272;
+                ctx.fillRect(x, 96, 48, 48);
                 requestAnimationFrame(draw);
             };
             draw();

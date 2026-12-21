@@ -18,7 +18,7 @@
 
     /** A safe file name ending in .svg, from what the visitor typed or the original image's name. */
     function svgName(text) {
-        let name = `${text || ''}`.trim().replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.svg$/i, '');
+        const name = `${text || ''}`.trim().replace(/[\\/:*?"<>|\p{Cc}]+/gu, '-').replace(/\.svg$/i, '');
         return `${name || 'image'}.svg`;
     }
 
@@ -86,12 +86,12 @@
             t._copy = q('button.copy');
             t._file.addEventListener('change', ev => {
                 ev.stopPropagation();
-                if (t._file.files && t._file.files[0]) t.loadFile(t._file.files[0]);
+                if (t._file.files?.[0]) t.loadFile(t._file.files[0]);
             });
             t._drop.addEventListener('change', ev => {
                 // The file input's own change bubbles through the drop zone. Only handle real drops here.
                 if (ev.target !== t._drop) return;
-                const dropped = t._drop.value && t._drop.value[0];
+                const dropped = t._drop.value?.[0];
                 if (dropped) t.setImage(dropped.name, dropped.type, new Uint8Array(dropped.content));
             });
             t._drop.addEventListener('rejected', () => t._setStatus('Drop a PNG, JPG, WebP, or BMP image.', 'danger'));
@@ -111,7 +111,7 @@
                 });
                 input.addEventListener('change', ev => ev.stopPropagation());
             }
-            t._backdrops.forEach(button => button.addEventListener('click', () => t.setBackdrop(button.dataset.backdrop)));
+            t._backdrops.forEach(button => { button.addEventListener('click', () => t.setBackdrop(button.dataset.backdrop)); });
             t._name.addEventListener('input', ev => ev.stopPropagation());
             for (const input of [t._label, t._description]) {
                 input.addEventListener('input', ev => {
@@ -153,17 +153,17 @@
         setBackdrop(name) {
             const t = this;
             t._panels.dataset.backdrop = name;
-            t._backdrops.forEach(button => button.setAttribute('aria-pressed', button.dataset.backdrop === name ? 'true' : 'false'));
+            t._backdrops.forEach(button => { button.setAttribute('aria-pressed', button.dataset.backdrop === name ? 'true' : 'false'); });
         },
         options() {
             const t = this;
             return {
                 mode: t._style.value === 'bw' ? 'bw' : 'color',
-                colors: parseInt(t._colors.value) || 0,
+                colors: parseInt(t._colors.value, 10) || 0,
                 removeBackground: t._background.checked,
                 smooth: t._smooth.value !== 'straight',
-                speckle: parseInt(t._speckle.value) || 0,
-                threshold: parseInt(t._threshold.value) || 128,
+                speckle: parseInt(t._speckle.value, 10) || 0,
+                threshold: parseInt(t._threshold.value, 10) || 128,
             };
         },
         async loadFile(file) {
@@ -199,7 +199,7 @@
             } catch (ex) {
                 if (run !== t._run) return;
                 t._result.removeAttribute('aria-busy');
-                t._setStatus(`${ex && ex.message ? ex.message : ex}`, 'danger');
+                t._setStatus(`${ex?.message ? ex.message : ex}`, 'danger');
                 t._result.hidden = true;
                 return;
             }

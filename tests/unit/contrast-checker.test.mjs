@@ -6,7 +6,6 @@ test.beforeEach(async ({ page }) => {
 });
 
 const tool = page => page.locator('app-contrast-checker');
-const level = (page, name) => tool(page).locator(`[data-level="${name}"]`);
 
 test('explains an unreadable color', async ({ page }) => {
     await typeInto(tool(page), 'Background color', 'not a color');

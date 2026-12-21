@@ -80,7 +80,7 @@
         constructor(srcWidth, srcHeight, outWidth, outHeight, interpolate) {
             const canvas = new OffscreenCanvas(outWidth, outHeight);
             const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: true });
-            if (!gl || !gl.getExtension('EXT_color_buffer_float')) throw new Error('WebGL2 is not available');
+            if (!gl?.getExtension('EXT_color_buffer_float')) throw new Error('WebGL2 is not available');
             const max = gl.getParameter(gl.MAX_TEXTURE_SIZE);
             if (Math.max(srcWidth, srcHeight, outWidth, outHeight) > max) throw new Error(`this device's graphics can't hold pictures over ${max} pixels wide`);
             Object.assign(this, { canvas, gl, srcWidth, srcHeight, outWidth, outHeight, interpolate, programs: {} });
@@ -588,7 +588,7 @@ void main() {
      * brightest levels and turns shadows into black patches. Unknown codes get the usual HD or SD ones.
      */
     function fullRangeColors(colors, height) {
-        if (!colors || !colors.fullRange) return null;
+        if (!colors?.fullRange) return null;
         const hd = height >= 720;
         return {
             fullRange: true,
@@ -888,7 +888,7 @@ void main() {
 
     /** The key frame time at or before `time`, where a cut without re-encoding can start. */
     function keyFrameBefore(source, time) {
-        const frames = source.video && source.video.frames;
+        const frames = source.video?.frames;
         if (!frames) return time;
         return videoSpan(frames, { start: time, end: time + 1 }).origin;
     }
@@ -899,7 +899,7 @@ void main() {
      * frames that start a little early, so their edit list can start at the exact cut. `turn` adds to its rotation.
      */
     async function copyTrack(source, track, { cut = null, turn = 0 } = {}) {
-        let frames = await framesOf(source, track);
+        const frames = await framesOf(source, track);
         const out = {
             video: track.kind === 'video',
             codec: track.codecString,
@@ -957,7 +957,7 @@ void main() {
     async function videoDecoderConfig(track) {
         if (typeof VideoDecoder === 'undefined' || typeof VideoEncoder === 'undefined') throw noCodecs('re-encode video');
         const config = { codec: track.codecString, codedWidth: track.codedWidth, codedHeight: track.codedHeight };
-        if (track.description && track.description.length) config.description = new Uint8Array(track.description);
+        if (track.description?.length) config.description = new Uint8Array(track.description);
         const supported = track.codecString && await VideoDecoder.isConfigSupported(config).then(r => r.supported, () => false);
         if (!supported) {
             throw `This browser can't decode ${codecName(track.codecString)} video, so it can't change it. Choose a format that can hold ${codecName(track.codecString)}, such as MKV, to remove the metadata only, or try another browser.`;
@@ -1146,7 +1146,7 @@ void main() {
             }
         }
         const canvas = gpu ? null : new OffscreenCanvas(width, height);
-        const context = canvas && canvas.getContext('2d');
+        const context = canvas?.getContext('2d');
         if (context) context.imageSmoothingQuality = 'high';
         const store = new FrameStore();
         const list = [];
@@ -1156,7 +1156,7 @@ void main() {
         const frameLength = 1e6 / sourceRate;
         const encoder = new VideoEncoder({
             output: (chunk, meta) => {
-                if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
+                if (meta?.decoderConfig?.description) description = new Uint8Array(meta.decoderConfig.description);
                 const data = new Uint8Array(chunk.byteLength);
                 chunk.copyTo(data);
                 if (!firstKey && chunk.type === 'key') firstKey = data;
@@ -1256,7 +1256,7 @@ void main() {
     function kWeighting(rate) {
         const shelf = (() => {
             const f0 = 1681.974450955533, g = 3.999843853973347, q = 0.7071752369554196;
-            const k = Math.tan(Math.PI * f0 / rate), vh = Math.pow(10, g / 20), vb = Math.pow(vh, 0.4996667741545416);
+            const k = Math.tan(Math.PI * f0 / rate), vh = 10 ** (g / 20), vb = vh ** 0.4996667741545416;
             const a0 = 1 + k / q + k * k;
             return [(vh + vb * k / q + k * k) / a0, 2 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0, 2 * (k * k - 1) / a0, (1 - k / q + k * k) / a0];
         })();
@@ -1464,7 +1464,7 @@ void main() {
         const track = source.audio;
         if (typeof AudioDecoder === 'undefined') throw noCodecs('decode audio');
         const decoderConfig = { codec: track.codecString, sampleRate: Math.round(track.sampleRate), numberOfChannels: track.channels };
-        if (track.description && track.description.length) decoderConfig.description = new Uint8Array(track.description);
+        if (track.description?.length) decoderConfig.description = new Uint8Array(track.description);
         const supported = track.codecString && await AudioDecoder.isConfigSupported(decoderConfig).then(r => r.supported, () => false);
         if (!supported) throw `This browser can't decode ${codecName(track.codecString)} audio, so it can't change it. Keep the original audio, and choose a format that can hold it, such as MKV.`;
         const frames = await framesOf(source, track);
@@ -1566,7 +1566,7 @@ void main() {
             await decodeAudio(source, job, plan.range, async (planes, n, rate) => each(mixPlanes(planes, n, channels), n, rate));
         };
         // Loudness first, when the audio is to be brought to a set level: a pass that only measures it.
-        let gain = Math.pow(10, (plan.gainDb || 0) / 20);
+        let gain = 10 ** ((plan.gainDb || 0) / 20);
         if (plan.normalize) {
             let meter = null;
             await pump(async (planes, n, rate) => {
@@ -1574,9 +1574,9 @@ void main() {
                 meter.add(planes, n);
             });
             if (meter && Number.isFinite(meter.lufs)) {
-                gain = Math.pow(10, (plan.normalize - meter.lufs) / 20);
+                gain = 10 ** ((plan.normalize - meter.lufs) / 20);
                 // Never louder than 1 dB below full scale, so it doesn't clip.
-                const ceiling = Math.pow(10, -1 / 20);
+                const ceiling = 10 ** (-1 / 20);
                 if (meter.peak * gain > ceiling) {
                     gain = ceiling / meter.peak;
                     job.notes.push(`The audio was brought up as far as it could go without clipping, to ${(meter.lufs + 20 * Math.log10(gain)).toFixed(1)} LUFS.`);
@@ -1659,7 +1659,7 @@ void main() {
         let description = null, failure = null, written = 0;
         const encoder = new AudioEncoder({
             output: (chunk, meta) => {
-                if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
+                if (meta?.decoderConfig?.description) description = new Uint8Array(meta.decoderConfig.description);
                 const data = new Uint8Array(chunk.byteLength);
                 chunk.copyTo(data);
                 list.push(store.add(data), data.length, chunk.timestamp, 0, chunk.duration || 0, 1);
@@ -1673,7 +1673,7 @@ void main() {
                 if (failure) throw failure;
                 await room(encoder, 'encodeQueueSize');
                 const joined = new Float32Array(n * planes.length);
-                planes.forEach((p, c) => joined.set(p.subarray(0, n), c * n));
+                planes.forEach((p, c) => { joined.set(p.subarray(0, n), c * n); });
                 const data = new AudioData({ format: 'f32-planar', sampleRate, numberOfFrames: n, numberOfChannels: planes.length, timestamp: Math.round(written * 1e6 / sampleRate), data: joined });
                 written += n;
                 encoder.encode(data);
@@ -1696,7 +1696,7 @@ void main() {
                     // Opus always runs at 48 kHz; AAC keeps the source rate.
                     sampleRate: opus ? 48000 : rate,
                     channels: plan.channels,
-                    language: (source && source.audio && source.audio.language) || 'und',
+                    language: source?.audio?.language || 'und',
                     playSeconds: written / rate,
                     frames: Float64Array.from(list),
                     blob: store.finish(),
@@ -1743,7 +1743,7 @@ void main() {
         // The WAV header: RIFF, a fmt chunk for 16-bit PCM, and the data chunk's size. WAV has no place for a
         // comment players show, so nothing else is added.
         const header = new DataView(new ArrayBuffer(44));
-        const text = (at, value) => [...value].forEach((c, i) => header.setUint8(at + i, c.charCodeAt(0)));
+        const text = (at, value) => [...value].forEach((c, i) => { header.setUint8(at + i, c.charCodeAt(0)); });
         text(0, 'RIFF');
         header.setUint32(4, 36 + data.size, true);
         text(8, 'WAVE');
@@ -1893,7 +1893,7 @@ void main() {
      * in microseconds), and fast (cut at the key frame before the start, without re-encoding).
      */
     async function convert(source, plan, job) {
-        if (source.skipped && source.skipped.length) job.notes.push(...source.skipped.map(x => `Left out: ${x}.`));
+        if (source.skipped?.length) job.notes.push(...source.skipped.map(x => `Left out: ${x}.`));
         const range = plan.range || null;
         const mp4 = ['mp4', 'mov', 'm4a'].includes(plan.format);
         const copyVideo = plan.video && plan.video.action === 'copy';
@@ -1921,7 +1921,7 @@ void main() {
             else {
                 const videoLength = tracks[0] ? tracks[0].playSeconds * 1e6 : 0;
                 audio = await encodeAudio(source, { ...plan.audio, range: span, lengthUs: plan.audio.replace ? videoLength || plan.audio.replace.length / plan.audio.replace.rate * 1e6 : plan.audio.lengthUs || 0 }, job);
-                if (cut && cut.edits) Object.assign(audio, { trimUs: cut.start - cut.origin, lengthUs: lengthUs / (plan.audio.speed || 1) });
+                if (cut?.edits) Object.assign(audio, { trimUs: cut.start - cut.origin, lengthUs: lengthUs / (plan.audio.speed || 1) });
             }
             tracks.push(audio);
         }
@@ -2054,7 +2054,7 @@ void main() {
         let description = null, firstKey = null, failure = null, kept = 0;
         const encoder = new VideoEncoder({
             output: (chunk, meta) => {
-                if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
+                if (meta?.decoderConfig?.description) description = new Uint8Array(meta.decoderConfig.description);
                 const data = new Uint8Array(chunk.byteLength);
                 chunk.copyTo(data);
                 if (!firstKey && chunk.type === 'key') firstKey = data;
@@ -2309,7 +2309,7 @@ void main() {
         let description = null, firstKey = null, failure = null;
         const encoder = new VideoEncoder({
             output: (chunk, meta) => {
-                if (meta && meta.decoderConfig && meta.decoderConfig.description) description = new Uint8Array(meta.decoderConfig.description);
+                if (meta?.decoderConfig?.description) description = new Uint8Array(meta.decoderConfig.description);
                 const data = new Uint8Array(chunk.byteLength);
                 chunk.copyTo(data);
                 if (!firstKey && chunk.type === 'key') firstKey = data;

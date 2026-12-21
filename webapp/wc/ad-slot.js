@@ -30,7 +30,7 @@
         if (!config) {
             config = fetch('/appConfig.json')
                 .then(response => response.ok ? response.json() : {})
-                .then(data => data && data.ads && data.ads.client ? data.ads : null)
+                .then(data => data?.ads?.client ? data.ads : null)
                 .catch(() => null);
         }
         return config;
@@ -63,7 +63,7 @@
         async connected() {
             const t = this;
             const ads = await getAdsConfig();
-            const slot = ads && ads.slots && ads.slots[t.name];
+            const slot = ads?.slots?.[t.name];
             if (!slot) return;
             t._ads = ads;
             t._slot = `${slot}`;

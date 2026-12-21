@@ -149,16 +149,16 @@ self.onmessage = e => { postMessage({ started: true }); try { postMessage({ ok: 
                 const names = [...new Set(matches.flatMap(m => m.named ? Object.keys(m.named) : []))];
                 const head = webui.create('tr');
                 ['#', 'Position', 'Match', ...Array.from({ length: groupCount }, (_, i) => `Group ${i + 1}`), ...names.map(n => `<${n}>`)]
-                    .forEach(h => head.appendChild(webui.create('th', { text: h, style: 'text-align:left; border-bottom:1px solid #888; padding:0.25em 0.5em;' })));
+                    .forEach(h => { head.appendChild(webui.create('th', { text: h, style: 'text-align:left; border-bottom:1px solid #888; padding:0.25em 0.5em;' })); });
                 const body = document.createDocumentFragment();
                 body.appendChild(head);
                 matches.slice(0, 200).forEach((m, i) => {
                     const row = webui.create('tr');
                     const cells = [`${i + 1}`, `${m.index}`, m.text, ...Array.from({ length: groupCount }, (_, g) => m.groups[g]), ...names.map(n => m.named ? m.named[n] : null)];
-                    cells.forEach(value => row.appendChild(webui.create('td', {
+                    cells.forEach(value => { row.appendChild(webui.create('td', {
                         text: value === null || value === undefined ? '(no match)' : value,
                         style: `padding:0.25em 0.5em; border-bottom:1px solid #8884; font-family:monospace; white-space:pre-wrap;${value === null ? ' opacity:0.6;' : ''}`,
-                    })));
+                    })); });
                     body.appendChild(row);
                 });
                 table.replaceChildren(body);
@@ -216,8 +216,8 @@ self.onmessage = e => { postMessage({ started: true }); try { postMessage({ ok: 
                 timer = setTimeout(update, 150);
             };
             await Promise.all(['webui-input-message', 'webui-alert', 'app-tool-output'].map(tag => customElements.whenDefined(tag)));
-            [pattern, text, replace].forEach(el => el.addEventListener('input', schedule));
-            Object.values(flags).forEach(box => box.addEventListener('change', update));
+            [pattern, text, replace].forEach(el => { el.addEventListener('input', schedule); });
+            Object.values(flags).forEach(box => { box.addEventListener('change', update); });
             if (!pattern.value && !text.value) {
                 pattern.setValue('(?<user>[\\w.+-]+)@(?<domain>[\\w-]+\\.[\\w.]+)');
                 text.setValue('Contact ana@example.com or support@aptul.com for help.');

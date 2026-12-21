@@ -24,7 +24,7 @@
         if (lineMatch) return message;
         const positionMatch = message.match(/position (\d+)/);
         if (positionMatch) {
-            const { line, column } = lineAndColumn(text, parseInt(positionMatch[1]));
+            const { line, column } = lineAndColumn(text, parseInt(positionMatch[1], 10));
             return `${message} (line ${line}, column ${column})`;
         }
         return message;

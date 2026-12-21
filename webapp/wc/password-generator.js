@@ -41,7 +41,7 @@
             const p = randomIndex(length);
             if (!positions.includes(p)) positions.push(p);
         }
-        positions.forEach((p, i) => chars[p] = sets[i][randomIndex(sets[i].length)]);
+        positions.forEach((p, i) => { chars[p] = sets[i][randomIndex(sets[i].length)]; });
         return chars.join('');
     }
 
@@ -82,8 +82,8 @@
             t.replaceChildren(wrap);
 
             const run = () => {
-                const size = Math.min(128, Math.max(4, parseInt(length.value) || 20));
-                const n = Math.min(50, Math.max(1, parseInt(count.value) || 1));
+                const size = Math.min(128, Math.max(4, parseInt(length.value, 10) || 20));
+                const n = Math.min(50, Math.max(1, parseInt(count.value, 10) || 1));
                 const chosen = ['upper', 'lower', 'digits', 'symbols'].filter(key => boxes[key].checked);
                 const avoid = boxes.ambiguous.checked;
                 if (!chosen.length) {
@@ -102,7 +102,7 @@
             button.addEventListener('click', run);
             length.addEventListener('change', run);
             count.addEventListener('change', run);
-            Object.values(boxes).forEach(box => box.addEventListener('change', run));
+            Object.values(boxes).forEach(box => { box.addEventListener('change', run); });
             run();
         },
     });

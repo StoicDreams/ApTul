@@ -19,8 +19,8 @@
     function parseTime(text) {
         const m = /^\s*(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?\s*$/.exec(text || '');
         if (!m) return NaN;
-        const fraction = m[4] ? parseInt(m[4]) / Math.pow(10, m[4].length) : 0;
-        return (parseInt(m[1] || '0') * 3600) + parseInt(m[2]) * 60 + parseInt(m[3]) + fraction;
+        const fraction = m[4] ? parseInt(m[4], 10) / 10 ** m[4].length : 0;
+        return (parseInt(m[1] || '0', 10) * 3600) + parseInt(m[2], 10) * 60 + parseInt(m[3], 10) + fraction;
     }
     /** A time as SRT (00:01:02,345) or VTT (00:01:02.345) writes it. */
     function formatTime(seconds, separator) {

@@ -52,7 +52,7 @@ for (const [route, shown, hidden] of TOOL_PAGES) {
         await openPage(page, route);
         for (const selector of shown) await expect(tool(page).locator(selector), selector).toBeAttached();
         // Settings wait in a panel that opens once a video is chosen; each is marked with the tools that show it.
-        const offered = el => { const box = el.closest('[data-tools]'); return !box || !box.hidden; };
+        const offered = el => { const box = el.closest('[data-tools]'); return !box?.hidden; };
         for (const selector of shown) await expect.poll(() => tool(page).locator(selector).evaluate(offered), `${selector} shows`).toBe(true);
         for (const selector of hidden) await expect.poll(() => tool(page).locator(selector).evaluate(offered), `${selector} is hidden`).toBe(false);
     });

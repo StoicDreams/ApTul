@@ -107,14 +107,14 @@
             const run = () => {
                 const current = kind.value || 'paragraphs';
                 const limit = LIMITS[current];
-                const n = Math.min(limit, Math.max(1, parseInt(count.value) || 1));
+                const n = Math.min(limit, Math.max(1, parseInt(count.value, 10) || 1));
                 const items = generate(current, n, opening.checked);
                 const text = format(items, current, html.checked);
                 output.setAttribute('language', html.checked ? 'html' : 'text');
                 output.setValue(text);
                 const plain = items.join(' ');
                 const wordCount = plain.split(/\s+/).filter(Boolean).length;
-                stats.innerText = `${wordCount.toLocaleString()} words, ${plain.length.toLocaleString()} characters.${(parseInt(count.value) || 0) > limit ? ` Limited to ${limit} ${current === 'list' ? 'list items' : current}.` : ''}`;
+                stats.innerText = `${wordCount.toLocaleString()} words, ${plain.length.toLocaleString()} characters.${(parseInt(count.value, 10) || 0) > limit ? ` Limited to ${limit} ${current === 'list' ? 'list items' : current}.` : ''}`;
             };
             await Promise.all(['webui-input-text', 'webui-dropdown', 'webui-button', 'app-tool-output'].map(tag => customElements.whenDefined(tag)));
             const setLimit = () => count.setAttribute('max', LIMITS[kind.value || 'paragraphs']);

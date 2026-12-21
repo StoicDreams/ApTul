@@ -152,7 +152,7 @@
             t._download = t.template.querySelector('webui-button.download');
             t._download.style.display = 'none';
             t._download.addEventListener('click', _ => t.download());
-            t._fileSelect.addEventListener('change', ev => {
+            t._fileSelect.addEventListener('change', () => {
                 t.setValue(t._fileSelect.value);
             });
             // Dropping an image anywhere on the tool works the same as choosing it with the button.
@@ -257,7 +257,7 @@
         },
         async applyTransition() {
             const t = this;
-            if (!t.sourceFile || !t.sourceFile.content || !t.sourceFile.content.startsWith('data')) return;
+            if (!t.sourceFile?.content?.startsWith('data')) return;
             const run = t._run = (t._run || 0) + 1;
             t._converted = null;
             t._download.style.display = 'none';
@@ -267,11 +267,11 @@
                 let width = t.width;
                 switch (t._resize.value) {
                     case 'Width':
-                        width = parseInt(t._resizeValue.value) || width;
+                        width = parseInt(t._resizeValue.value, 10) || width;
                         height = Math.max(1, Math.round(width * (t.height / t.width)));
                         break;
                     case 'Height':
-                        height = parseInt(t._resizeValue.value) || height;
+                        height = parseInt(t._resizeValue.value, 10) || height;
                         width = Math.max(1, Math.round(height * (t.width / t.height)));
                         break;
                 }

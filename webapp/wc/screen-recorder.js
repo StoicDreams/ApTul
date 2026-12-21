@@ -88,18 +88,18 @@
             t._setStatus('');
             t._result.hidden = true;
             const media = navigator.mediaDevices;
-            if (!media || !media.getDisplayMedia || typeof MediaRecorder === 'undefined') {
+            if (!media?.getDisplayMedia || typeof MediaRecorder === 'undefined') {
                 return t._setStatus(window.isSecureContext
                     ? 'This browser can\'t record the screen. Try Chrome, Edge, or Firefox on a computer.'
                     : 'Browsers only record the screen on secure pages, and this page was opened over plain http. Open it at an https address to record.', 'danger');
             }
-            const fps = parseInt(t._fps.value);
+            const fps = parseInt(t._fps.value, 10);
             t._streams = [];
             let screen;
             try {
                 screen = await media.getDisplayMedia({ video: { frameRate: { ideal: fps, max: fps } }, audio: t._screenSound.checked });
             } catch (ex) {
-                return t._setStatus(ex && ex.name === 'NotAllowedError' ? 'Recording was cancelled: no screen, window, or tab was chosen.' : `The screen could not be recorded: ${ex && ex.message ? ex.message : ex}`, ex && ex.name === 'NotAllowedError' ? 'info' : 'danger');
+                return t._setStatus(ex && ex.name === 'NotAllowedError' ? 'Recording was cancelled: no screen, window, or tab was chosen.' : `The screen could not be recorded: ${ex?.message ? ex.message : ex}`, ex && ex.name === 'NotAllowedError' ? 'info' : 'danger');
             }
             t._streams.push(screen);
             // The screen's sound and the microphone, mixed into one track.
@@ -128,11 +128,11 @@
                 recorder = new MediaRecorder(stream, { mimeType: type || undefined, videoBitsPerSecond: fps > 30 ? 12e6 : 8e6, audioBitsPerSecond: 160000 });
             } catch (ex) {
                 t._release();
-                return t._setStatus(`This browser can't record video: ${ex && ex.message ? ex.message : ex}`, 'danger');
+                return t._setStatus(`This browser can't record video: ${ex?.message ? ex.message : ex}`, 'danger');
             }
             t._recorder = recorder;
             t._recordedType = recorder.mimeType || type;
-            recorder.addEventListener('dataavailable', ev => { if (ev.data && ev.data.size) chunks.push(ev.data); });
+            recorder.addEventListener('dataavailable', ev => { if (ev.data?.size) chunks.push(ev.data); });
             recorder.addEventListener('stop', () => t._finish(chunks));
             // Choosing "Stop sharing" in the browser ends the recording too.
             screen.getVideoTracks()[0].addEventListener('ended', () => t.stop());
@@ -185,7 +185,7 @@
                 t._state.textContent = '';
             } catch (ex) {
                 t._state.textContent = '';
-                t._setStatus(`The recording could not be saved: ${ex && ex.message ? ex.message : ex}`, 'danger');
+                t._setStatus(`The recording could not be saved: ${ex?.message ? ex.message : ex}`, 'danger');
             } finally {
                 for (const el of [t._format, t._fps, t._screenSound, t._mic]) el.disabled = false;
             }
@@ -209,7 +209,7 @@
         download() {
             const t = this;
             if (!t.output) return;
-            const base = `${t._name.value || ''}`.trim().replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(mp4|webm)$/i, '') || 'screen-recording';
+            const base = `${t._name.value || ''}`.trim().replace(/[\\/:*?"<>|\p{Cc}]+/gu, '-').replace(/\.(mp4|webm)$/i, '') || 'screen-recording';
             const link = webui.create('a', { href: t._outputUrl, download: `${base}.${t._outputExt}` });
             document.body.appendChild(link);
             link.click();

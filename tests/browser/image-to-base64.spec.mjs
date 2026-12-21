@@ -5,8 +5,6 @@ test.beforeEach(async ({ page }) => {
 });
 
 const tool = page => page.locator('app-image-to-base64');
-// A 1x1 PNG.
-const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
 
 async function drop(page, name, type, base64) {
     await tool(page).locator('app-file-drop').evaluate((el, { name, type, base64 }) => {

@@ -34,7 +34,7 @@
         connected() {
             this.render();
         },
-        attrChanged(property, value) {
+        attrChanged() {
             if (this._rendered) this.render();
         },
         async render() {
@@ -43,7 +43,7 @@
             const { tools = [] } = await loadRegistry();
             const current = tools.find(tool => samePath(tool.url, location.pathname));
             const category = t.category || current?.category;
-            const limit = parseInt(t.limit) || 6;
+            const limit = parseInt(t.limit, 10) || 6;
             const others = tools.filter(tool => tool !== current);
             const related = [
                 ...others.filter(tool => tool.category === category),

@@ -45,7 +45,7 @@
             drop.appendChild(pick);
             const status = webui.create('webui-alert', { show: false });
             const results = webui.create('div', { class: 'base64-results', style: 'display:none; flex-direction:column; gap:var(--padding);' });
-            const codes = snippets({ content: 'data:,', name: '' }).map(([label, lang]) => {
+            const codes = snippets({ content: 'data:,', name: '' }).map(([label]) => {
                 const code = webui.create('app-tool-output', { language: 'text', label, 'data-snippet': label });
                 results.appendChild(code);
                 return code;
@@ -66,7 +66,7 @@
                     status.setValue({ text: `${file.name} is not an image this browser can read.` }, 'danger');
                     return;
                 }
-                snippets(file).forEach(([, , value], i) => codes[i].setValue(value));
+                snippets(file).forEach(([, , value], i) => { codes[i].setValue(value); });
                 preview.src = file.content;
                 preview.alt = file.name;
                 preview.style.display = '';
@@ -83,7 +83,7 @@
             // The file select sits inside the drop zone, and its change bubbles through it, so only handle real drops here.
             drop.addEventListener('change', ev => { if (ev.target === drop) show(drop.value[0]); });
             // The framework can send change before the file is read, while value is still undefined.
-            fileSelect.addEventListener('change', () => { if (fileSelect.value && fileSelect.value[0]) show(fileSelect.value[0]); });
+            fileSelect.addEventListener('change', () => { if (fileSelect.value?.[0]) show(fileSelect.value[0]); });
         },
     });
 }

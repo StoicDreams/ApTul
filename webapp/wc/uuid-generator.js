@@ -52,7 +52,7 @@
      */
     function generate(count, version, style) {
         const now = Date.now();
-        let list = [];
+        const list = [];
         for (let i = 0; i < count; i++) {
             list.push(version === '7' ? uuid7(now) : uuid4());
         }
@@ -93,7 +93,7 @@
             t.replaceChildren(wrap);
 
             const run = () => {
-                const n = Math.min(MAX_COUNT, Math.max(1, parseInt(count.value) || 1));
+                const n = Math.min(MAX_COUNT, Math.max(1, parseInt(count.value, 10) || 1));
                 const style = { upper: casing.value === 'upper', hyphens: hyphens.value !== 'no', braces: braces.value === 'yes' };
                 output.setAttribute('label', n === 1 ? 'UUID' : `${n} UUIDs`);
                 output.setValue(generate(n, version.value, style).join('\n'));
@@ -102,7 +102,7 @@
             // so anything typed while they loaded is handled.
             await Promise.all(['app-tool-output', 'webui-input-text', 'webui-dropdown', 'webui-button'].map(tag => customElements.whenDefined(tag)));
             button.addEventListener('click', run);
-            [version, casing, hyphens, braces].forEach(el => el.addEventListener('change', run));
+            [version, casing, hyphens, braces].forEach(el => { el.addEventListener('change', run); });
             count.addEventListener('change', run);
             // Show one straight away, so the page is useful before any clicks.
             run();

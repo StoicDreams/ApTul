@@ -1,7 +1,7 @@
 import { test, expect, openPage } from '../support/site.mjs';
 import { download } from '../helpers/pdf.mjs';
 import { readFileSync } from 'node:fs';
-import { tool, READ, readOutput, readInput, kinds, track, firstFrameSize, outputRows, squareIn, wavInfo } from '../helpers/video.mjs';
+import { tool, readOutput, readInput, kinds, track, firstFrameSize, outputRows, squareIn, wavInfo } from '../helpers/video.mjs';
 
 // Uses the Rust worker, so webapp/pkg must exist (run PowerShell/RunLocal.ps1 -PreBuildOnly or a Trunk build first),
 // and WebCodecs, which only a real browser has. The videos in tests/fixtures/video carry location, camera, title,
@@ -285,7 +285,7 @@ test('an encoder description with doubled header bytes, as Firefox gives, is reb
                 super({
                     ...init,
                     output: (chunk, meta) => {
-                        const good = meta && meta.decoderConfig && meta.decoderConfig.description && new Uint8Array(meta.decoderConfig.description);
+                        const good = meta?.decoderConfig?.description && new Uint8Array(meta.decoderConfig.description);
                         if (good) {
                             const spsLength = good[6] << 8 | good[7];
                             const sps = [...good.subarray(8, 8 + spsLength)];

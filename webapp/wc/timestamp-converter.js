@@ -23,7 +23,7 @@
         }
         // Safari only reads "2026-01-31 14:30" with a T between the date and time.
         const ms = Date.parse(value.replace(/^(\d{4}-\d{2}-\d{2}) (\d)/, '$1T$2'));
-        if (isNaN(ms)) throw new Error('Enter a Unix timestamp, such as 1700000000, or a date, such as 2026-01-31 14:30.');
+        if (Number.isNaN(ms)) throw new Error('Enter a Unix timestamp, such as 1700000000, or a date, such as 2026-01-31 14:30.');
         return { ms, unit: 'date' };
     }
 
@@ -41,7 +41,7 @@
     /** Every format shown for a moment in time, in display order. */
     function describe(ms) {
         const date = new Date(ms);
-        if (isNaN(date.getTime())) throw new Error('That date is outside the range JavaScript dates can show.');
+        if (Number.isNaN(date.getTime())) throw new Error('That date is outside the range JavaScript dates can show.');
         const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
         return [
             ['Unix timestamp (seconds)', `${Math.floor(ms / 1000)}`],
@@ -81,7 +81,7 @@
             wrap.append(row, status, results);
             t.replaceChildren(wrap);
 
-            const clear = () => outputs.forEach(output => output.setValue(''));
+            const clear = () => outputs.forEach(output => { output.setValue(''); });
             const update = () => {
                 status.removeAttribute('show');
                 const text = input.value || '';
@@ -91,7 +91,7 @@
                 }
                 try {
                     const { ms, unit } = parseInput(text);
-                    describe(ms).forEach(([, value], i) => outputs[i].setValue(value));
+                    describe(ms).forEach(([, value], i) => { outputs[i].setValue(value); });
                     if (unit !== 'date') status.setValue({ text: `Read as ${unit}.` }, 'info');
                 } catch (error) {
                     clear();

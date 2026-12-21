@@ -54,7 +54,7 @@ const audioLevel = (page, which = 'output') => tool(page).evaluate(async (el, wh
     const audio = source.audio;
     const frames = await ApTulVideo.framesOf(source, audio);
     const config = { codec: audio.codecString, sampleRate: Math.round(audio.sampleRate), numberOfChannels: audio.channels };
-    if (audio.description && audio.description.length) config.description = new Uint8Array(audio.description);
+    if (audio.description?.length) config.description = new Uint8Array(audio.description);
     let sum = 0, count = 0, meter = null;
     const decoder = new AudioDecoder({
         output: data => {
@@ -338,7 +338,7 @@ const audioPitch = page => tool(page).evaluate(async el => {
     const audio = source.audio;
     const frames = await ApTulVideo.framesOf(source, audio);
     const config = { codec: audio.codecString, sampleRate: Math.round(audio.sampleRate), numberOfChannels: audio.channels };
-    if (audio.description && audio.description.length) config.description = new Uint8Array(audio.description);
+    if (audio.description?.length) config.description = new Uint8Array(audio.description);
     const samples = [];
     let rate = 48000;
     const decoder = new AudioDecoder({

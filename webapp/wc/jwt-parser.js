@@ -13,7 +13,7 @@
             const base64 = str.replace(/-/g, '+').replace(/_/g, '/');
             const bytes = Uint8Array.from(atob(base64 + '='.repeat((4 - base64.length % 4) % 4)), c => c.charCodeAt(0));
             return JSON.parse(new TextDecoder().decode(bytes));
-        } catch (e) {
+        } catch {
             throw new Error("Invalid Base64 or JSON structure.");
         }
     }
@@ -50,7 +50,7 @@
             // --- 2. Logic: Process on Input ---
             const processToken = (rawToken) => {
                 resultContainer.innerHTML = ''; // Clear previous results
-                if (!rawToken || !rawToken.trim()) return;
+                if (!rawToken?.trim()) return;
                 const parts = rawToken.split('.');
                 if (parts.length !== 3) {
                     resultContainer.appendChild(webui.create('webui-alert', {

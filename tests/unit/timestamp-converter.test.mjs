@@ -9,7 +9,7 @@ const tool = page => page.locator('app-timestamp-converter');
 
 test('starts with the current time', async ({ page }) => {
     const now = Math.floor(Date.now() / 1000);
-    await expect.poll(async () => parseInt(await codeText(tool(page), 'Unix timestamp (seconds)'))).toBeGreaterThanOrEqual(now - 5);
+    await expect.poll(async () => parseInt(await codeText(tool(page), 'Unix timestamp (seconds)'), 10)).toBeGreaterThanOrEqual(now - 5);
 });
 
 test('reads seconds, milliseconds, microseconds, and nanoseconds', async ({ page }) => {

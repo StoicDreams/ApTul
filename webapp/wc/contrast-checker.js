@@ -3,7 +3,7 @@
  * Checks the contrast between text and background colors against the WCAG 2 accessibility levels.
  * Authored by Erik Gassler - Stoic Dreams
  * Copyright © 2026 Stoic Dreams - https://www.stoicdreams.com
- * Licensed under the MIT license - https://github.com/StoicDreams/MyFiCDN/blob/main/LICENSE
+ * Licensed under the MIT license or the Apache License 2.0, at your option - https://github.com/StoicDreams/ApTul#license
  */
 "use strict"
 {

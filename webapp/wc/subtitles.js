@@ -3,7 +3,7 @@
  * Read and write SRT, WebVTT, and ASS subtitles, read subtitle tracks from videos, and draw captions on pictures.
  * Authored by Erik Gassler - Stoic Dreams
  * Copyright © 2026 Stoic Dreams - https://www.stoicdreams.com
- * Licensed under the MIT license - https://github.com/StoicDreams/MyFiCDN/blob/main/LICENSE
+ * Licensed under the MIT license or the Apache License 2.0, at your option - https://github.com/StoicDreams/ApTul#license
  */
 "use strict";
 (() => {

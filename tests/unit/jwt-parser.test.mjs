@@ -57,8 +57,9 @@ test('a part that is not base64 JSON says decoding failed', async ({ page }) => 
 test('markup in a claim is shown as text', async ({ page }) => {
     await typeInto(tool(page), 'Encoded Token', token(header, { name: '<img src=x onerror="window.__xss=1">' }));
     await expect.poll(() => code(page, 'Primary')).toContain('<img');
-    // No image element was made from the claim, so nothing can run its onerror.
-    await expect(tool(page).locator('img')).toHaveCount(0);
+    // No image element was made from the claim, so nothing can run its onerror. Each webui-card holds an empty img of its
+    // own, with no src, for its image attribute.
+    await expect(tool(page).locator('img[src]')).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => window.__xss)).toBeUndefined();
 });
 

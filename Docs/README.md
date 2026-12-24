@@ -1,6 +1,6 @@
 # Ap Tul
 
-[Version: 0.1.67](https://github.com/StoicDreams/ApTul)
+[Version: 0.1.68](https://github.com/StoicDreams/ApTul)
 
 [WebUI](https://github.com/StoicDreams/WebUI)
 
